@@ -1,0 +1,4 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "nondeterministic RandomState; use BTreeMap or rustc_hash::FxHashMap with canonical tie-breakers" },
+    { path = "std::collections::HashSet", reason = "nondeterministic RandomState; use BTreeSet or rustc_hash::FxHashSet with canonical tie-breakers" },
+]

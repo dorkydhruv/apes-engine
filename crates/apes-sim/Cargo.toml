@@ -1,0 +1,17 @@
+[package]
+name = "apes-sim"
+description = "Synthetic and adversarial APES workloads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+apes-core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+
+[lints]
+workspace = true

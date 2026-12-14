@@ -1,0 +1,22 @@
+[package]
+name = "apes-cli"
+description = "CLI runner for APES scenarios, DAG traces, and benchmark summaries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "apes-cli"
+path = "src/main.rs"
+
+[dependencies]
+apes-core.workspace = true
+apes-sim.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

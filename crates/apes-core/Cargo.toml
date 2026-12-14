@@ -1,0 +1,18 @@
+[package]
+name = "apes-core"
+description = "Deterministic APES (Application-Preferred Execution Sequencing) domain types and ordering engine for Monad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

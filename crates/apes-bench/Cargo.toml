@@ -1,0 +1,22 @@
+[package]
+name = "apes-bench"
+description = "Criterion benchmarks and latency harness for the APES ordering engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+apes-core.workspace = true
+apes-sim.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "ordering"
+harness = false
+
+[lints]
+workspace = true
