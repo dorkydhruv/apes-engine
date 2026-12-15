@@ -342,6 +342,7 @@ pub struct LatencySummary {
     pub samples: usize,
     pub sccs_detected: usize,
     pub demotions_applied: usize,
+    pub sccs_fallback_collapsed: usize,
     pub p50_us: u64,
     pub p99_us: u64,
     pub p999_us: u64,
@@ -358,29 +359,44 @@ pub fn measure_latency_percentiles(
     policy: CycleResolutionPolicy,
     samples: usize,
 ) -> ApesResult<LatencySummary> {
-    let samples = samples.max(1);
-    let markets = (u64::from(block_size) / 125).max(16);
-    let (registry, txs) = build_cyclic_workload(block_size, markets, profile, 0x5eed)?;
     let cfg = EngineConfig {
         cycle_policy: policy,
         ..EngineConfig::default()
     };
+    measure_latency_percentiles_with_config(label, block_size, profile, &cfg, samples)
+}
+
+/// Runs `samples` timed iterations (after 2 warmup iterations) under an explicit `EngineConfig`
+/// (e.g., `demotion_batch_size` or `max_demotions_per_block` mega-SCC DoS mitigations).
+pub fn measure_latency_percentiles_with_config(
+    label: impl Into<String>,
+    block_size: u32,
+    profile: CyclicProfile,
+    cfg: &EngineConfig,
+    samples: usize,
+) -> ApesResult<LatencySummary> {
+    let samples = samples.max(1);
+    let markets = (u64::from(block_size) / 125).max(16);
+    let (registry, txs) = build_cyclic_workload(block_size, markets, profile, 0x5eed)?;
 
     let mut sccs_detected = 0usize;
     let mut demotions_applied = 0usize;
+    let mut sccs_fallback_collapsed = 0usize;
     for _ in 0..2 {
-        let dag = resolve(&registry, &txs, &cfg)?;
+        let dag = resolve(&registry, &txs, cfg)?;
         sccs_detected = dag.sccs_detected;
         demotions_applied = dag.demotions_applied;
+        sccs_fallback_collapsed = dag.sccs_fallback_collapsed;
     }
 
     let mut durations_us = Vec::with_capacity(samples);
     for _ in 0..samples {
         let t0 = Instant::now();
-        let dag = resolve(&registry, &txs, &cfg)?;
+        let dag = resolve(&registry, &txs, cfg)?;
         let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         sccs_detected = dag.sccs_detected;
         demotions_applied = dag.demotions_applied;
+        sccs_fallback_collapsed = dag.sccs_fallback_collapsed;
         durations_us.push(elapsed_us);
     }
     durations_us.sort_unstable();
@@ -393,10 +409,11 @@ pub fn measure_latency_percentiles(
     Ok(LatencySummary {
         label: label.into(),
         block_size,
-        policy,
+        policy: cfg.cycle_policy,
         samples,
         sccs_detected,
         demotions_applied,
+        sccs_fallback_collapsed,
         p50_us: pick(500, 1_000),
         p99_us: pick(990, 1_000),
         p999_us: pick(999, 1_000),

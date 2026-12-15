@@ -10,6 +10,23 @@ use apes_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod attacks;
+pub mod bam_lessons;
+
+pub use attacks::{
+    AttackPocSummary, poc1_scope_flip_and_sender_set_split, poc2_short_calldata_catchall_evasion,
+    poc3_int128_intermediate_overflow_and_min_clamping,
+    poc4_nonce_collateral_demotion_and_amplification, poc5_state_dependent_branch_revert_griefing,
+    run_all_attack_pocs,
+};
+pub use bam_lessons::{
+    BamStudyReport, CadenceCensorshipReport, CadenceFanoutRow, PriorityTaxRegimeRow,
+    PriorityTaxReport, ReceiptAuditEntry, SubSlotTtlPolicyRow, SubSlotTtlReport,
+    VerifiableReceiptsReport, declaration_intrinsic_gas, run_all_bam_studies,
+    simulate_cadence_censorship_tax, simulate_priority_tax_alignment, simulate_subslot_ttl,
+    simulate_verifiable_receipts,
+};
+
 /// A self-contained sequencing input: registered app preferences plus a batch of transactions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scenario {
