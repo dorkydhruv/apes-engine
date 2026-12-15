@@ -254,6 +254,7 @@ fn property_cadence_multislot_merges_always_execute_contiguous_valid_nonces() ->
                 enable_guardrails: true,
                 abort_on_nonce_gap: abort_gaps,
                 partition_lanes: true,
+                ..EngineConfig::default()
             };
             let dag = resolve_with_base_nonces(&reg, &txs, &cfg, &base_nonces)?;
             dag.check_invariants()?;

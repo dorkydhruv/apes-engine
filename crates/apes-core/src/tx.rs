@@ -23,19 +23,38 @@ pub struct DemotionGuardrail {
     /// Abort if the transaction is demoted more than this many times.
     #[serde(default)]
     pub max_demotions: Option<u32>,
+    /// BAM-inspired sub-slot rank-slippage TTL: abort if `execution_rank` slips more than
+    /// this many positions behind the transaction's baseline Default Order rank
+    /// (`execution_rank > default_rank + max_rank_slippage`), protecting even single-opinion
+    /// victims displaced by external cycle trampolines.
+    #[serde(default)]
+    pub max_rank_slippage: Option<u32>,
 }
 
 impl DemotionGuardrail {
     /// True if no guardrail is configured.
     pub fn is_unbounded(&self) -> bool {
-        !self.abort_on_demotion && self.worst_allowed_rank.is_none() && self.max_demotions.is_none()
+        !self.abort_on_demotion
+            && self.worst_allowed_rank.is_none()
+            && self.max_demotions.is_none()
+            && self.max_rank_slippage.is_none()
     }
 
-    /// Checks the guardrail against a resolved outcome.
-    ///
-    /// Checks run in a fixed order (`abort_on_demotion`, then `max_demotions`, then
-    /// `worst_allowed_rank`), so the abort reason is always the same for the same input.
+    /// Checks absolute demotion and rank bounds (without comparing against `default_rank`).
     pub fn check(&self, demotion_count: u32, execution_rank: u32) -> Option<AbortReason> {
+        self.check_with_default_rank(demotion_count, execution_rank, execution_rank)
+    }
+
+    /// Checks all guardrail bounds including sub-slot rank-slippage TTL relative to `default_rank`.
+    ///
+    /// Checks run in a fixed order (`abort_on_demotion`, `max_demotions`,
+    /// `worst_allowed_rank`, `max_rank_slippage`) so the abort reason is deterministic.
+    pub fn check_with_default_rank(
+        &self,
+        demotion_count: u32,
+        default_rank: u32,
+        execution_rank: u32,
+    ) -> Option<AbortReason> {
         if self.abort_on_demotion && demotion_count > 0 {
             return Some(AbortReason::AbortedOnCycleDemotion { demotion_count });
         }
@@ -53,6 +72,15 @@ impl DemotionGuardrail {
             return Some(AbortReason::ExceededWorstAllowedRank {
                 actual_rank: execution_rank,
                 worst_allowed_rank,
+            });
+        }
+        if let Some(max_slippage) = self.max_rank_slippage
+            && execution_rank > default_rank.saturating_add(max_slippage)
+        {
+            return Some(AbortReason::ExceededMaxRankSlippage {
+                default_rank,
+                actual_rank: execution_rank,
+                max_slippage,
             });
         }
         None
@@ -153,6 +181,7 @@ mod tests {
             abort_on_demotion: true,
             worst_allowed_rank: Some(0),
             max_demotions: Some(0),
+            max_rank_slippage: Some(0),
         };
         assert_eq!(g.check(0, 0), None);
         assert_eq!(
@@ -163,6 +192,7 @@ mod tests {
         let g = DemotionGuardrail {
             max_demotions: Some(1),
             worst_allowed_rank: Some(3),
+            max_rank_slippage: Some(1),
             ..DemotionGuardrail::default()
         };
         assert_eq!(g.check(1, 3), None);
@@ -178,6 +208,15 @@ mod tests {
             Some(AbortReason::ExceededWorstAllowedRank {
                 actual_rank: 4,
                 worst_allowed_rank: 3
+            })
+        );
+        assert_eq!(g.check_with_default_rank(0, 0, 1), None);
+        assert_eq!(
+            g.check_with_default_rank(0, 0, 2),
+            Some(AbortReason::ExceededMaxRankSlippage {
+                default_rank: 0,
+                actual_rank: 2,
+                max_slippage: 1,
             })
         );
     }

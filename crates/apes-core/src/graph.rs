@@ -15,7 +15,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
-use crate::config::CycleResolutionPolicy;
+use crate::config::{CycleResolutionPolicy, MultiOpinionFeeFloor};
 use crate::dag::{DagEdge, DagEdgeKind, NonceGapTx, StaleNonceTx};
 use crate::error::{ApesError, ApesResult};
 use crate::interaction::InteractionDeclaration;
@@ -41,6 +41,8 @@ pub struct NonceInfo {
     pub nonce_next: Vec<Option<u32>>,
     /// True if `tx` is a nonce successor of a wildcard transaction present in this batch (§3.3.4).
     pub is_wildcard_successor: Vec<bool>,
+    /// Upstream wildcard nonce predecessor `tx_idx` responsible for deferring this transaction, if any.
+    pub wildcard_pred_tx: Vec<Option<u32>>,
     /// Per-transaction missing-predecessor info `Some((expected_nonce, actual_nonce))` (`actual > expected`).
     pub gap_for_tx: Vec<Option<(u64, u64)>>,
     /// Per-transaction stale-nonce info `Some((min_valid_nonce, actual_nonce))` (`actual < min_valid`).
@@ -58,6 +60,7 @@ impl NonceInfo {
         let mut nonce_prev = vec![None; n];
         let mut nonce_next = vec![None; n];
         let mut is_wildcard_successor = vec![false; n];
+        let mut wildcard_pred_tx = vec![None; n];
         let mut gap_for_tx = vec![None; n];
         let mut stale_for_tx = vec![None; n];
 
@@ -89,17 +92,18 @@ impl NonceInfo {
                 next_gid = next_gid
                     .checked_add(1)
                     .ok_or(ApesError::BatchTooLarge { len: n })?;
-                let mut seen_wc_stale = false;
+                let mut last_wc_stale: Option<u32> = None;
                 for pos in 0..live_start {
                     let (actual_nonce, tx_idx) = chain[pos];
                     let ti = tx_idx as usize;
                     sender_group[ti] = stale_gid;
                     stale_for_tx[ti] = Some((base, actual_nonce));
-                    if seen_wc_stale {
+                    if let Some(wc_idx) = last_wc_stale {
                         is_wildcard_successor[ti] = true;
+                        wildcard_pred_tx[ti] = Some(wc_idx);
                     }
                     if txs[ti].is_wildcard() {
-                        seen_wc_stale = true;
+                        last_wc_stale = Some(tx_idx);
                     }
                     if pos > 0 {
                         let prev_idx = chain[pos - 1].1;
@@ -115,7 +119,7 @@ impl NonceInfo {
                 next_gid = next_gid
                     .checked_add(1)
                     .ok_or(ApesError::BatchTooLarge { len: n })?;
-                let mut seen_wildcard = false;
+                let mut last_wildcard: Option<u32> = None;
                 let mut first_missing_nonce: Option<u64> = None;
                 let mut expected_next: Option<u64> = min_valid;
 
@@ -136,11 +140,12 @@ impl NonceInfo {
                         expected_next = actual_nonce.checked_add(1);
                     }
 
-                    if seen_wildcard {
+                    if let Some(wc_idx) = last_wildcard {
                         is_wildcard_successor[ti] = true;
+                        wildcard_pred_tx[ti] = Some(wc_idx);
                     }
                     if txs[ti].is_wildcard() {
-                        seen_wildcard = true;
+                        last_wildcard = Some(tx_idx);
                     }
                     if pos > 0 {
                         let prev_idx = live_slice[pos - 1].1;
@@ -180,6 +185,7 @@ impl NonceInfo {
             nonce_prev,
             nonce_next,
             is_wildcard_successor,
+            wildcard_pred_tx,
             gap_for_tx,
             stale_for_tx,
             nonce_gaps,
@@ -280,6 +286,7 @@ impl RowArena {
         nonces: &NonceInfo,
         strict_registry_check: bool,
         abort_on_nonce_gap: bool,
+        multi_opinion_fee_floor: Option<MultiOpinionFeeFloor>,
     ) -> ApesResult<Self> {
         let n = txs.len();
         let mut app_to_dense: BTreeMap<&AppId, AppIdx> = BTreeMap::new();
@@ -317,8 +324,14 @@ impl RowArena {
                     continue;
                 };
                 if let Some(prefs) = registry.get(&entry.app_id)
-                    && let Some(score) =
-                        prefs.score_interaction(&tx.tx_id, &tx.sender, scope, entry)?
+                    && let Some(score) = prefs.score_interaction_with_floor(
+                        &tx.tx_id,
+                        &tx.sender,
+                        scope,
+                        entry,
+                        tx.priority_fee,
+                        multi_opinion_fee_floor,
+                    )?
                 {
                     entries.push((app_idx, score));
                 }
@@ -374,6 +387,14 @@ struct AppBucketLink {
     unanim_in: Option<u32>,
     /// Surviving `UnanimousPreference` outgoing suffix `m -> B_{app, q}`.
     unanim_out: Option<u32>,
+}
+
+/// Reusable scratch buffers filled by `CondensedGraph::apply_demotion`.
+#[derive(Debug, Default)]
+pub struct DemotionScratch {
+    pub d_set: Vec<u32>,
+    pub rest_set: Vec<u32>,
+    pub blames: Vec<(u32, u32)>,
 }
 
 /// Compact strata barrier recording one MIP 605 §3.3.5 demotion `(Y \ D) -> D` over
@@ -772,41 +793,68 @@ impl CondensedGraph {
         }
     }
 
-    /// Executes one MIP 605 §3.3.5 demotion step for victim `d_cnode` inside cyclic
-    /// component `comp` (sorted ascending by cnode id).
+    /// Executes one MIP 605 §3.3.5 demotion step for one or more root victims `d_roots`
+    /// inside cyclic component `comp` (sorted ascending by cnode id), writing `D`, `Y \ D`,
+    /// and `(d_tx_idx, blame_tx_idx)` pairs into `scratch`.
     pub fn apply_demotion(
         &mut self,
         comp: &[u32],
-        d_cnode: u32,
+        d_roots: &[u32],
         policy: CycleResolutionPolicy,
         demotion_count: &mut [u32],
-        out_d_set: &mut Vec<u32>,
-        out_rest_set: &mut Vec<u32>,
+        scratch: &mut DemotionScratch,
     ) -> ApesResult<()> {
+        let out_d_set = &mut scratch.d_set;
+        let out_rest_set = &mut scratch.rest_set;
+        let out_blames = &mut scratch.blames;
         out_d_set.clear();
         out_rest_set.clear();
+        out_blames.clear();
 
-        if self.is_bucket(d_cnode) {
+        if d_roots.is_empty() {
             return Err(ApesError::DagInvariant(
-                "demotion victim cannot be an un-nonced single-opinion bucket".to_owned(),
+                "demotion step requires at least one victim cnode".to_owned(),
             ));
         }
 
         let (d_tag, rest_tag) = self.alloc_stamp_pair();
+        let mut accepted_roots: Vec<u32> = Vec::with_capacity(d_roots.len());
+        let mut chain_buf: Vec<u32> = Vec::new();
 
-        // Build D = {d} U (nonce_successors(d) ∩ Y).
-        out_d_set.push(d_cnode);
-        self.cnode_stamp[d_cnode as usize] = d_tag;
-        let mut cur = d_cnode;
-        while !self.is_bucket(cur) {
-            let Some(nx) = self.explicit_nonce_out[self.explicit_idx(cur)] else {
-                break;
-            };
-            if comp.binary_search(&nx).is_ok() {
-                out_d_set.push(nx);
-                self.cnode_stamp[nx as usize] = d_tag;
+        // Build D = U_r ({d_r} U (nonce_successors(d_r) ∩ Y)), ensuring `|D| < |comp|` so
+        // `Y \ D` is always non-empty.
+        for (r_idx, &d_cnode) in d_roots.iter().enumerate() {
+            if self.is_bucket(d_cnode) {
+                return Err(ApesError::DagInvariant(
+                    "demotion victim cannot be an un-nonced single-opinion bucket".to_owned(),
+                ));
             }
-            cur = nx;
+            if self.cnode_stamp[d_cnode as usize] == d_tag {
+                continue;
+            }
+            chain_buf.clear();
+            chain_buf.push(d_cnode);
+            let mut cur = d_cnode;
+            while !self.is_bucket(cur) {
+                let Some(nx) = self.explicit_nonce_out[self.explicit_idx(cur)] else {
+                    break;
+                };
+                if comp.binary_search(&nx).is_ok() && self.cnode_stamp[nx as usize] != d_tag {
+                    chain_buf.push(nx);
+                }
+                cur = nx;
+            }
+            if r_idx > 0 && out_d_set.len() + chain_buf.len() >= comp.len() {
+                break;
+            }
+            let blame_tx_idx = self.explicit_txs[self.explicit_idx(d_cnode)];
+            accepted_roots.push(d_cnode);
+            for &v in &chain_buf {
+                self.cnode_stamp[v as usize] = d_tag;
+                out_d_set.push(v);
+                let d_tx_idx = self.explicit_txs[self.explicit_idx(v)];
+                out_blames.push((d_tx_idx, blame_tx_idx));
+            }
         }
         out_d_set.sort_unstable();
 
@@ -853,31 +901,33 @@ impl CondensedGraph {
 
         // 1. Remove outgoing unanimity links from `D` in `O(out_deg(D))`.
         //    Under `AsymmetricCycleBlame`, also strip outgoing unanimity links from any
-        //    downstream intra-batch nonce successors of `d_cnode` outside `Y`, closing the
-        //    2-nonce + disagreement trampoline `y -> c_1 -(nonce)-> c_2 -> x`.
+        //    downstream intra-batch nonce successors of each accepted root outside `Y`, closing
+        //    the 2-nonce + disagreement trampoline `y -> c_1 -(nonce)-> c_2 -> x`.
         if strip_all_outgoing_from_d {
-            let mut cur_succ = d_cnode;
-            loop {
-                let ui = self.explicit_idx(cur_succ);
-                let start = self.unanim_offsets[ui] as usize;
-                let end = self.unanim_offsets[ui + 1] as usize;
-                for pos in start..end {
-                    if !self.unanim_alive[pos] {
-                        continue;
+            for &d_root in &accepted_roots {
+                let mut cur_succ = d_root;
+                loop {
+                    let ui = self.explicit_idx(cur_succ);
+                    let start = self.unanim_offsets[ui] as usize;
+                    let end = self.unanim_offsets[ui + 1] as usize;
+                    for pos in start..end {
+                        if !self.unanim_alive[pos] {
+                            continue;
+                        }
+                        let w = self.unanim_targets[pos];
+                        // Preserve intra-chain forward links among `d_root` and its own nonce successors.
+                        if !self.is_same_live_nonce_chain(d_root, w) {
+                            self.unanim_alive[pos] = false;
+                        }
                     }
-                    let w = self.unanim_targets[pos];
-                    // Preserve intra-chain forward links among `d` and its own nonce successors.
-                    if !self.is_same_live_nonce_chain(d_cnode, w) {
-                        self.unanim_alive[pos] = false;
+                    for link in &mut self.explicit_bucket_links[ui] {
+                        link.unanim_out = None;
                     }
+                    let Some(nx) = self.explicit_nonce_out[ui] else {
+                        break;
+                    };
+                    cur_succ = nx;
                 }
-                for link in &mut self.explicit_bucket_links[ui] {
-                    link.unanim_out = None;
-                }
-                let Some(nx) = self.explicit_nonce_out[ui] else {
-                    break;
-                };
-                cur_succ = nx;
             }
         } else {
             for &u in out_d_set.iter() {
@@ -946,6 +996,97 @@ impl CondensedGraph {
         }
 
         Ok(())
+    }
+
+    /// Emergency consensus DoS fallback (`EngineConfig::max_demotions_per_block`): strips
+    /// remaining intra-component `UnanimousPreference` edges incident to explicit nodes in
+    /// `comp` in `O(|comp| + deg(comp))` so `comp` becomes 100% acyclic and falls back to
+    /// MIP 605 §3.3.1 Default Order in Kahn completion while preserving every mandatory
+    /// `Nonce` edge and every intra-app `SingleBucket` chain.
+    pub fn collapse_scc_to_default_order(
+        &mut self,
+        comp: &[u32],
+        blame_cnode: u32,
+        policy: CycleResolutionPolicy,
+        demotion_count: &mut [u32],
+        out_blames: &mut Vec<(u32, u32)>,
+    ) {
+        out_blames.clear();
+        let (comp_tag, _) = self.alloc_stamp_pair();
+        let mut app_intervals: Vec<(AppIdx, u32, u32)> = Vec::new();
+        for &v in comp {
+            self.cnode_stamp[v as usize] = comp_tag;
+            if self.is_bucket(v) {
+                let b = &self.buckets[v as usize];
+                if let Some(last) = app_intervals.last_mut()
+                    && last.0 == b.app
+                {
+                    last.2 = b.pos_in_app;
+                } else {
+                    app_intervals.push((b.app, b.pos_in_app, b.pos_in_app));
+                }
+            }
+        }
+
+        let blame_tx_idx = self.explicit_txs[self.explicit_idx(blame_cnode)];
+        let strip_all_outgoing = matches!(policy, CycleResolutionPolicy::AsymmetricCycleBlame);
+
+        for &v in comp {
+            if self.is_bucket(v) {
+                continue;
+            }
+            let ui = self.explicit_idx(v);
+            let tx_idx = self.explicit_txs[ui];
+            demotion_count[tx_idx as usize] += 1;
+            out_blames.push((tx_idx, blame_tx_idx));
+
+            let start = self.unanim_offsets[ui] as usize;
+            let end = self.unanim_offsets[ui + 1] as usize;
+            for pos in start..end {
+                if self.unanim_alive[pos]
+                    && (strip_all_outgoing
+                        || self.cnode_stamp[self.unanim_targets[pos] as usize] == comp_tag)
+                {
+                    self.unanim_alive[pos] = false;
+                }
+            }
+
+            if strip_all_outgoing {
+                for link in &mut self.explicit_bucket_links[ui] {
+                    link.unanim_out = None;
+                }
+            }
+
+            for &(app, l_pos, r_pos) in &app_intervals {
+                let (b_start, b_end) = self.app_bucket_ranges[app as usize];
+                let g_a = b_end - b_start;
+                if let Some(link) = self.explicit_bucket_links[ui]
+                    .iter_mut()
+                    .find(|lk| lk.app == app)
+                {
+                    if let Some(q) = link.unanim_out {
+                        let next_q = q.max(r_pos + 1);
+                        link.unanim_out = (next_q < g_a).then_some(next_q);
+                    }
+                    if let Some(p) = link.unanim_in
+                        && p >= l_pos
+                    {
+                        for entry in &mut self.bucket_unanim_out[(b_start + p) as usize] {
+                            if entry.0 == v {
+                                entry.1 = false;
+                            }
+                        }
+                        if l_pos > 0 {
+                            let new_p = l_pos - 1;
+                            link.unanim_in = Some(new_p);
+                            self.bucket_unanim_out[(b_start + new_p) as usize].push((v, true));
+                        } else {
+                            link.unanim_in = None;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Runs MIP 605 §3.3.6 Kahn topological completion over surviving unanimity links,

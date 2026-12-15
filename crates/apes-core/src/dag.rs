@@ -29,6 +29,82 @@ pub struct DagEdge {
     pub kind: DagEdgeKind,
 }
 
+/// Structured BAM-grade sequencing audit trail explaining why a transaction landed at its
+/// final `execution_rank`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SequencingProvenance {
+    /// Placed by surviving unanimous application preferences.
+    Unanimous,
+    /// Placed by canonical `(priority_fee, tx_index, tx_id)` tie-breaker.
+    FeeTieBreak,
+    /// Demoted while breaking cyclic component `scc_id` (canonicalized `0..sccs_detected`),
+    /// triggered by cycle-demotion victim `blame_tx`.
+    CycleDemoted { scc_id: u32, blame_tx: TxId },
+    /// Explicit wildcard/legacy transaction deferred to the post-declaring tail.
+    Wildcard,
+    /// Declaring transaction whose unanimity links were pruned and execution deferred
+    /// because its same-sender nonce predecessor `wildcard_predecessor` was a wildcard
+    /// (MIP 605 §3.3.4).
+    WildcardDeferred { wildcard_predecessor: TxId },
+}
+
+impl SequencingProvenance {
+    /// 3-bit primary provenance tag (`0..=4`) packed into bits `0..=2` of `status_byte`.
+    pub const fn tag_3bit(&self) -> u8 {
+        match self {
+            Self::Unanimous => 0,
+            Self::FeeTieBreak => 1,
+            Self::CycleDemoted { .. } => 2,
+            Self::Wildcard => 3,
+            Self::WildcardDeferred { .. } => 4,
+        }
+    }
+}
+
+/// Decoded view of the 1-byte EVM sequencing receipt status word (`TxSequencingReceipt::status_byte`).
+///
+/// Wire layout (`u8`):
+/// - bits `0..=2`: 3-bit provenance tag (`0 = Unanimous`, `1 = FeeTieBreak`, `2 = CycleDemoted`,
+///   `3 = Wildcard`, `4 = WildcardDeferred`)
+/// - bit  `3`: `displaced_below_default_order` (`execution_rank > default_rank`)
+/// - bits `4..=7`: 4-bit saturating cycle tag (`(scc_id + 1).min(15)` when `CycleDemoted`, else `0`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedReceiptStatusByte {
+    pub provenance_tag: u8,
+    pub displaced_below_default_order: bool,
+    pub scc_nibble: u8,
+}
+
+impl DecodedReceiptStatusByte {
+    pub const fn encode(
+        provenance: &SequencingProvenance,
+        displaced_below_default_order: bool,
+    ) -> u8 {
+        let tag = provenance.tag_3bit() & 0x07;
+        let disp = if displaced_below_default_order {
+            0x08
+        } else {
+            0x00
+        };
+        let nibble = match provenance {
+            SequencingProvenance::CycleDemoted { scc_id, .. } => {
+                let s = scc_id.saturating_add(1);
+                if s > 15 { 15u8 } else { s as u8 }
+            }
+            _ => 0u8,
+        };
+        tag | disp | (nibble << 4)
+    }
+
+    pub const fn decode(byte: u8) -> Self {
+        Self {
+            provenance_tag: byte & 0x07,
+            displaced_below_default_order: (byte & 0x08) != 0,
+            scc_nibble: byte >> 4,
+        }
+    }
+}
+
 /// Per-transaction sequencing receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxSequencingReceipt {
@@ -36,6 +112,10 @@ pub struct TxSequencingReceipt {
     /// 0-based position in `ResolvedDag::execution_order`.
     pub execution_rank: u32,
     pub reason: OrderingReason,
+    /// Structured provenance (`CycleDemoted { scc_id, blame_tx }`, `WildcardDeferred`, etc.).
+    pub provenance: SequencingProvenance,
+    /// Compact 1-byte wire status word suitable for EVM transaction receipts.
+    pub status_byte: u8,
     pub demotion_count: u32,
     /// Parallel execution wave (0 when lanes are not partitioned).
     pub wave: u32,
@@ -94,6 +174,10 @@ pub struct ResolvedDag {
     pub lanes: Vec<Vec<TxId>>,
     pub sccs_detected: usize,
     pub demotions_applied: usize,
+    /// Number of residual cyclic components collapsed directly to Default Order when
+    /// `EngineConfig::max_demotions_per_block` was reached (`0` when uncapped or below cap).
+    #[serde(default)]
+    pub sccs_fallback_collapsed: usize,
 }
 
 fn invariant(msg: impl Into<String>) -> ApesError {
@@ -162,6 +246,37 @@ impl ResolvedDag {
                 return Err(invariant(format!(
                     "receipt {i} reason {:?} inconsistent with demotion_count {}",
                     r.reason, r.demotion_count
+                )));
+            }
+            if matches!(r.provenance, SequencingProvenance::CycleDemoted { .. })
+                != (r.demotion_count > 0)
+            {
+                return Err(invariant(format!(
+                    "receipt {i} provenance {:?} inconsistent with demotion_count {}",
+                    r.provenance, r.demotion_count
+                )));
+            }
+            let decoded = DecodedReceiptStatusByte::decode(r.status_byte);
+            if decoded.provenance_tag != r.provenance.tag_3bit() {
+                return Err(invariant(format!(
+                    "receipt {i} status_byte 0x{:02x} tag {} mismatches provenance {:?}",
+                    r.status_byte, decoded.provenance_tag, r.provenance
+                )));
+            }
+            if let SequencingProvenance::CycleDemoted { blame_tx, .. } = &r.provenance
+                && !node_set.contains(blame_tx)
+            {
+                return Err(invariant(format!(
+                    "receipt {i} references unknown blame_tx {blame_tx}"
+                )));
+            }
+            if let SequencingProvenance::WildcardDeferred {
+                wildcard_predecessor,
+            } = &r.provenance
+                && !node_set.contains(wildcard_predecessor)
+            {
+                return Err(invariant(format!(
+                    "receipt {i} references unknown wildcard_predecessor {wildcard_predecessor}"
                 )));
             }
             if let Some(lane) = r.lane
@@ -351,10 +466,14 @@ mod tests {
     }
 
     fn receipt(n: u64, rank: u32, wave: u32) -> TxSequencingReceipt {
+        let provenance = SequencingProvenance::Unanimous;
+        let status_byte = DecodedReceiptStatusByte::encode(&provenance, false);
         TxSequencingReceipt {
             tx_id: id(n),
             execution_rank: rank,
             reason: OrderingReason::Unanimous,
+            provenance,
+            status_byte,
             demotion_count: 0,
             wave,
             lane: None,
@@ -381,6 +500,7 @@ mod tests {
             lanes: vec![],
             sccs_detected: 1,
             demotions_applied: 1,
+            sccs_fallback_collapsed: 0,
         }
     }
 

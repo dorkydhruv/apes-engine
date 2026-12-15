@@ -6,9 +6,12 @@
 use std::collections::BTreeMap;
 
 use crate::config::EngineConfig;
-use crate::dag::{AbortedTx, DagEdge, ResolvedDag, TxSequencingReceipt};
+use crate::dag::{
+    AbortedTx, DagEdge, DecodedReceiptStatusByte, ResolvedDag, SequencingProvenance,
+    TxSequencingReceipt,
+};
 use crate::error::{ApesError, ApesResult};
-use crate::graph::{CondensedGraph, NonceInfo, RowArena, compute_default_ranks};
+use crate::graph::{CondensedGraph, DemotionScratch, NonceInfo, RowArena, compute_default_ranks};
 use crate::primitives::{AppId, SenderId, TxId};
 use crate::reason::{AbortReason, OrderingReason};
 use crate::scc::TarjanWorkspace;
@@ -52,6 +55,7 @@ pub fn resolve_with_base_nonces(
         &nonces,
         config.strict_registry_check,
         config.abort_on_nonce_gap,
+        config.multi_opinion_fee_floor,
     )?;
 
     // 3. Build condensed preference + nonce graph (strictly gating buckets to un-nonced,
@@ -59,48 +63,97 @@ pub fn resolve_with_base_nonces(
     let mut graph = CondensedGraph::build(txs, &nonces, &default_rank, &rows)?;
 
     let mut tarjan = TarjanWorkspace::with_capacity(graph.num_cnodes());
-    let mut active_sccs: Vec<Vec<u32>> = Vec::new();
+    let mut initial_sccs: Vec<Vec<u32>> = Vec::new();
     tarjan.find_cyclic_all(
         graph.num_cnodes(),
         |v, out| graph.push_scc_neighbors(v, out),
-        &mut active_sccs,
+        &mut initial_sccs,
     );
 
-    let sccs_detected = active_sccs.len();
+    let sccs_detected = initial_sccs.len();
+    // Canonicalize initial `scc_id` (`0..sccs_detected`) by each component's unique minimum
+    // `default_rank` so receipts are 100% invariant to input slice permutation.
+    initial_sccs.sort_unstable_by_key(|comp| comp_min_default_rank(comp, &graph, &default_rank));
+    let mut active_sccs: Vec<(u32, Vec<u32>)> = Vec::with_capacity(sccs_detected);
+    for (idx, comp) in initial_sccs.into_iter().enumerate() {
+        let scc_id =
+            u32::try_from(idx).map_err(|_| ApesError::BatchTooLarge { len: sccs_detected })?;
+        active_sccs.push((scc_id, comp));
+    }
 
-    // 4. Iterative MIP 605 §3.3.5 cycle breaking via demotion.
+    // 4. Iterative MIP 605 §3.3.5 cycle breaking via demotion (with optional mega-SCC batching
+    //    `config.demotion_batch_size` and hard DoS budget `config.max_demotions_per_block`).
     let mut demotion_count = vec![0u32; n];
+    let mut last_demotion_info: Vec<Option<(u32, u32)>> = vec![None; n];
     let mut demotions_applied: usize = 0;
-    let mut d_set: Vec<u32> = Vec::new();
-    let mut rest_set: Vec<u32> = Vec::new();
+    let mut sccs_fallback_collapsed: usize = 0;
+    let mut scratch = DemotionScratch::default();
+    let mut sub_sccs: Vec<Vec<u32>> = Vec::new();
+    let mut victim_roots: Vec<u32> = Vec::new();
+    let batch_size = (config.demotion_batch_size.max(1)) as usize;
 
     while !active_sccs.is_empty() {
-        let (comp_idx, victim_cnode) =
-            select_demotion_victim(&active_sccs, &graph, &rows, &default_rank)?;
-        let comp = active_sccs.swap_remove(comp_idx);
+        if let Some(max_iters) = config.max_demotions_per_block
+            && demotions_applied >= max_iters as usize
+        {
+            // Hard DoS safety cap reached: collapse all remaining cyclic components directly
+            // to MIP 605 §3.3.1 Default Order in linear time while preserving mandatory nonces
+            // and single-opinion bucket chains.
+            while let Some((scc_id, comp)) = active_sccs.pop() {
+                let blame_cnode = select_single_comp_victim(&comp, &graph, &rows, &default_rank)?;
+                graph.collapse_scc_to_default_order(
+                    &comp,
+                    blame_cnode,
+                    config.cycle_policy,
+                    &mut demotion_count,
+                    &mut scratch.blames,
+                );
+                for &(d_tx_idx, blame_tx_idx) in &scratch.blames {
+                    last_demotion_info[d_tx_idx as usize] = Some((scc_id, blame_tx_idx));
+                }
+                sccs_fallback_collapsed += 1;
+            }
+            break;
+        }
+
+        let comp_idx = select_demotion_victims(
+            &active_sccs,
+            &graph,
+            &rows,
+            &default_rank,
+            batch_size,
+            &mut victim_roots,
+        )?;
+        let (scc_id, comp) = active_sccs.swap_remove(comp_idx);
 
         graph.apply_demotion(
             &comp,
-            victim_cnode,
+            &victim_roots,
             config.cycle_policy,
             &mut demotion_count,
-            &mut d_set,
-            &mut rest_set,
+            &mut scratch,
         )?;
         demotions_applied += 1;
+        for &(d_tx_idx, blame_tx_idx) in &scratch.blames {
+            last_demotion_info[d_tx_idx as usize] = Some((scc_id, blame_tx_idx));
+        }
 
+        sub_sccs.clear();
         tarjan.find_cyclic_subset(
             graph.num_cnodes(),
-            &rest_set,
+            &scratch.rest_set,
             |v, out| graph.push_scc_neighbors(v, out),
-            &mut active_sccs,
+            &mut sub_sccs,
         );
         tarjan.find_cyclic_subset(
             graph.num_cnodes(),
-            &d_set,
+            &scratch.d_set,
             |v, out| graph.push_scc_neighbors(v, out),
-            &mut active_sccs,
+            &mut sub_sccs,
         );
+        for sub in sub_sccs.drain(..) {
+            active_sccs.push((scc_id, sub));
+        }
     }
 
     // 5. MIP 605 §3.3.6 Completion via Kahn's topological sort using Default Order.
@@ -180,7 +233,11 @@ pub fn resolve_with_base_nonces(
         let candidate_rank = u32::try_from(executed_indices.len())
             .map_err(|_| ApesError::BatchTooLarge { len: n })?;
         if config.enable_guardrails
-            && let Some(reason) = tx.guardrail.check(demotion_count[ti], candidate_rank)
+            && let Some(reason) = tx.guardrail.check_with_default_rank(
+                demotion_count[ti],
+                default_rank[ti],
+                candidate_rank,
+            )
         {
             if let (Some(gid), Some(nc)) = (nonce_group, tx.nonce) {
                 earliest_aborted_in_group.entry(gid).or_insert(nc);
@@ -215,21 +272,41 @@ pub fn resolve_with_base_nonces(
         let execution_rank =
             u32::try_from(rank_usize).map_err(|_| ApesError::BatchTooLarge { len: n })?;
         let tx = &txs[ti];
-        let reason = if tx.is_wildcard() {
-            OrderingReason::Wildcard
-        } else if demotion_count[ti] > 0 {
-            OrderingReason::CycleDemoted
+        let (reason, provenance) = if tx.is_wildcard() {
+            (OrderingReason::Wildcard, SequencingProvenance::Wildcard)
+        } else if let Some((scc_id, blame_idx)) = last_demotion_info[ti] {
+            (
+                OrderingReason::CycleDemoted,
+                SequencingProvenance::CycleDemoted {
+                    scc_id,
+                    blame_tx: txs[blame_idx as usize].tx_id.clone(),
+                },
+            )
+        } else if let Some(wc_pred_idx) = nonces.wildcard_pred_tx[ti] {
+            (
+                OrderingReason::FeeTieBreak,
+                SequencingProvenance::WildcardDeferred {
+                    wildcard_predecessor: txs[wc_pred_idx as usize].tx_id.clone(),
+                },
+            )
         } else if has_unanimity[ti] {
-            OrderingReason::Unanimous
+            (OrderingReason::Unanimous, SequencingProvenance::Unanimous)
         } else {
-            OrderingReason::FeeTieBreak
+            (
+                OrderingReason::FeeTieBreak,
+                SequencingProvenance::FeeTieBreak,
+            )
         };
+        let displaced = execution_rank > default_rank[ti];
+        let status_byte = DecodedReceiptStatusByte::encode(&provenance, displaced);
 
         execution_order.push(tx.tx_id.clone());
         receipts.push(TxSequencingReceipt {
             tx_id: tx.tx_id.clone(),
             execution_rank,
             reason,
+            provenance,
+            status_byte,
             demotion_count: demotion_count[ti],
             wave: tx_wave[ti],
             lane: tx_lane[ti],
@@ -248,7 +325,140 @@ pub fn resolve_with_base_nonces(
         lanes,
         sccs_detected,
         demotions_applied,
+        sccs_fallback_collapsed,
     })
+}
+
+fn comp_min_default_rank(comp: &[u32], graph: &CondensedGraph, default_rank: &[u32]) -> u32 {
+    let mut best = u32::MAX;
+    for &cnode in comp {
+        if graph.is_bucket(cnode) {
+            if let Some(&first_tx) = graph.buckets[cnode as usize].members.first() {
+                best = best.min(default_rank[first_tx as usize]);
+            }
+        } else {
+            let tx_idx = graph.explicit_txs[graph.explicit_idx(cnode)];
+            best = best.min(default_rank[tx_idx as usize]);
+        }
+    }
+    best
+}
+
+fn select_single_comp_victim(
+    comp: &[u32],
+    graph: &CondensedGraph,
+    rows: &RowArena,
+    default_rank: &[u32],
+) -> ApesResult<u32> {
+    let mut best_first: Option<(u32, u32)> = None;
+    for &v in comp {
+        if graph.is_bucket(v) {
+            continue;
+        }
+        let tx_idx = graph.explicit_txs[graph.explicit_idx(v)];
+        if rows.row(tx_idx).len() >= 2 {
+            let dr = default_rank[tx_idx as usize];
+            if best_first.is_none_or(|(bdr, _)| dr > bdr) {
+                best_first = Some((dr, v));
+            }
+        }
+    }
+    if let Some((_, v)) = best_first {
+        return Ok(v);
+    }
+
+    let mut best_second: Option<(u32, u32)> = None;
+    for &v in comp {
+        if let Some(pred_cnode) = graph.explicit_nonce_pred_cnode(v)
+            && comp.binary_search(&pred_cnode).is_ok()
+        {
+            let tx_idx = graph.explicit_txs[graph.explicit_idx(v)];
+            let dr = default_rank[tx_idx as usize];
+            if best_second.is_none_or(|(bdr, _)| dr > bdr) {
+                best_second = Some((dr, v));
+            }
+        }
+    }
+    if let Some((_, v)) = best_second {
+        return Ok(v);
+    }
+
+    Err(ApesError::DagInvariant(
+        "cyclic component contained neither a multi-opinion tx nor an intra-SCC nonce edge"
+            .to_owned(),
+    ))
+}
+
+/// Selects the target component index and populates `out_victims` with `1..=batch_size`
+/// root victims in descending `default_rank` (lowest in MIP 605 §3.3.1 Default Order first).
+///
+/// When `batch_size <= 1` or the component has `< 6` multi-opinion candidates, `out_victims`
+/// receives the single exact MIP 605 §3.3.5 victim.
+fn select_demotion_victims(
+    active_sccs: &[(u32, Vec<u32>)],
+    graph: &CondensedGraph,
+    rows: &RowArena,
+    default_rank: &[u32],
+    batch_size: usize,
+    out_victims: &mut Vec<u32>,
+) -> ApesResult<usize> {
+    out_victims.clear();
+    let (ci, primary) = select_demotion_victim(active_sccs, graph, rows, default_rank)?;
+    if batch_size <= 1 {
+        out_victims.push(primary);
+        return Ok(ci);
+    }
+
+    let comp = &active_sccs[ci].1;
+    let mut first_pref: Vec<(u32, u32)> = Vec::new();
+    for &v in comp {
+        if graph.is_bucket(v) {
+            continue;
+        }
+        let tx_idx = graph.explicit_txs[graph.explicit_idx(v)];
+        if rows.row(tx_idx).len() >= 2 {
+            first_pref.push((default_rank[tx_idx as usize], v));
+        }
+    }
+
+    if !first_pref.is_empty() {
+        let limit = batch_size.min((first_pref.len() / 3).max(1));
+        if limit <= 1 {
+            out_victims.push(primary);
+            return Ok(ci);
+        }
+        first_pref.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for &(_, v) in first_pref.iter().take(limit) {
+            out_victims.push(v);
+        }
+        return Ok(ci);
+    }
+
+    let mut second_pref: Vec<(u32, u32)> = Vec::new();
+    for &v in comp {
+        if let Some(pred_cnode) = graph.explicit_nonce_pred_cnode(v)
+            && comp.binary_search(&pred_cnode).is_ok()
+        {
+            let tx_idx = graph.explicit_txs[graph.explicit_idx(v)];
+            second_pref.push((default_rank[tx_idx as usize], v));
+        }
+    }
+    if second_pref.is_empty() {
+        return Err(ApesError::DagInvariant(
+            "cyclic component contained neither a multi-opinion tx nor an intra-SCC nonce edge"
+                .to_owned(),
+        ));
+    }
+    let limit = batch_size.min((second_pref.len() / 2).max(1));
+    if limit <= 1 {
+        out_victims.push(primary);
+        return Ok(ci);
+    }
+    second_pref.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for &(_, v) in second_pref.iter().take(limit) {
+        out_victims.push(v);
+    }
+    Ok(ci)
 }
 
 /// Selects `(component_index, victim_cnode)` across all currently cyclic components using
@@ -256,14 +466,14 @@ pub fn resolve_with_base_nonces(
 /// `AsymmetricCycleBlame` differs by stripping `D`'s outgoing priority-laundering trampolines
 /// in `CondensedGraph::apply_demotion`, avoiding false positives on legitimate multi-hop routers).
 fn select_demotion_victim(
-    active_sccs: &[Vec<u32>],
+    active_sccs: &[(u32, Vec<u32>)],
     graph: &CondensedGraph,
     rows: &RowArena,
     default_rank: &[u32],
 ) -> ApesResult<(usize, u32)> {
     // First preference: multi-opinion transaction (`row.len() >= 2`) lowest in Default Order.
     let mut best_first: Option<(u32, usize, u32)> = None;
-    for (ci, comp) in active_sccs.iter().enumerate() {
+    for (ci, (_, comp)) in active_sccs.iter().enumerate() {
         for &v in comp {
             if graph.is_bucket(v) {
                 continue;
@@ -284,7 +494,7 @@ fn select_demotion_victim(
     // Second preference (MIP 605 §3.3.5): transaction in a cyclic component whose nonce
     // predecessor belongs to the same cyclic component, lowest in Default Order.
     let mut best_second: Option<(u32, usize, u32)> = None;
-    for (ci, comp) in active_sccs.iter().enumerate() {
+    for (ci, (_, comp)) in active_sccs.iter().enumerate() {
         for &v in comp {
             if let Some(pred_cnode) = graph.explicit_nonce_pred_cnode(v)
                 && comp.binary_search(&pred_cnode).is_ok()
@@ -1063,7 +1273,7 @@ mod tests {
         ];
         let nonces = NonceInfo::build(&gate_txs, &BTreeMap::new())?;
         let dr = compute_default_ranks(&gate_txs, &nonces)?;
-        let rows = RowArena::build(&reg, &gate_txs, &nonces, false, false)?;
+        let rows = RowArena::build(&reg, &gate_txs, &nonces, false, false, None)?;
         let g = CondensedGraph::build(&gate_txs, &nonces, &dr, &rows)?;
         assert!(g.is_bucket(g.tx_to_cnode[0]));
         assert!(!g.is_bucket(g.tx_to_cnode[1]));
@@ -1467,6 +1677,209 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bam_primitives_provenance_status_byte_rank_slippage_and_fee_floor() -> ApesResult<()> {
+        use crate::config::MultiOpinionFeeFloor;
+
+        let reg = linear_registry(&[1, 2, 3, 4])?;
+
+        // 1. All 5 `SequencingProvenance` variants + 1-byte `status_byte` decoding:
+        //    - tx 9: high-score single on app 1 (`Unanimous`)
+        //    - tx 10, 11, 12: 3-app unanimity cycle on apps 1, 2, 3 (`tx 12` has lowest fee => `CycleDemoted`)
+        //    - tx 20: isolated tx on app 4 (`FeeTieBreak`)
+        //    - tx 30 (sender 9, nonce 0): `Wildcard`
+        //    - tx 31 (sender 9, nonce 1): declaring successor of `tx 30` => `WildcardDeferred`
+        let batch_with_unanim = [
+            make_tx(9, 0, 8, None, 1, decl(&[(1, 500)])),
+            make_tx(10, 1, 1, None, 50, decl(&[(1, 100), (2, 0)])),
+            make_tx(11, 2, 2, None, 40, decl(&[(2, 100), (3, 0)])),
+            make_tx(12, 3, 3, None, 5, decl(&[(3, 100), (1, 0)])),
+            make_tx(20, 4, 4, None, 20, decl(&[(4, 10)])),
+            make_tx(30, 5, 9, Some(0), 99, InteractionDeclaration::Wildcard),
+            make_tx(31, 6, 9, Some(1), 99, decl(&[(4, 999)])),
+        ];
+        let dag_u = resolve(&reg, &batch_with_unanim, &EngineConfig::default())?;
+        dag_u.check_invariants()?;
+
+        let mut tags = BTreeSet::new();
+        for r in &dag_u.receipts {
+            let dec = DecodedReceiptStatusByte::decode(r.status_byte);
+            assert_eq!(dec.provenance_tag, r.provenance.tag_3bit());
+            tags.insert(dec.provenance_tag);
+        }
+        assert_eq!(tags, BTreeSet::from([0u8, 1, 2, 3, 4]));
+
+        // 2. Sub-slot rank-slippage TTL (`max_rank_slippage`) aborts displaced Figure-6 victim,
+        //    AND `MultiOpinionFeeFloor` blocks cheap 0-fee multi-opinion Figure-6 cycle injection:
+        let mut victim_x = make_tx(1, 0, 1, None, 100, decl(&[(1, 0)]));
+        victim_x.guardrail.max_rank_slippage = Some(1);
+        let c = make_tx(2, 1, 2, None, 0, decl(&[(1, 100), (2, 0)]));
+        let y = make_tx(3, 2, 2, None, 2, decl(&[(1, 0), (3, 100)]));
+        let h = make_tx(4, 3, 2, None, 2, decl(&[(2, 100), (3, 0)]));
+        let fig6 = [victim_x, c, y, h];
+
+        let ttl_dag = resolve(
+            &reg,
+            &fig6,
+            &EngineConfig {
+                enable_guardrails: true,
+                ..EngineConfig::default()
+            },
+        )?;
+        ttl_dag.check_invariants()?;
+        assert_eq!(ttl_dag.aborted.len(), 1);
+        assert!(matches!(
+            ttl_dag.aborted[0].reason,
+            AbortReason::ExceededMaxRankSlippage {
+                default_rank: 0,
+                actual_rank: 3,
+                max_slippage: 1,
+            }
+        ));
+
+        // With `MultiOpinionFeeFloor` (`score_cap = 0, min_priority_fee = 35`), cheap multi-opinion
+        // `{c, y, h}` have scores clamped to `0` so NO cycle forms and `victim_x` executes at rank 0!
+        let floor_dag = resolve(
+            &reg,
+            &fig6,
+            &EngineConfig {
+                enable_guardrails: true,
+                multi_opinion_fee_floor: Some(MultiOpinionFeeFloor {
+                    score_cap: Score(0),
+                    min_priority_fee: PriorityFee(35),
+                }),
+                ..EngineConfig::default()
+            },
+        )?;
+        floor_dag.check_invariants()?;
+        assert_eq!(floor_dag.sccs_detected, 0);
+        assert!(floor_dag.aborted.is_empty());
+        assert_eq!(floor_dag.execution_order[0], TxId::from_u64(1));
+        Ok(())
+    }
+
+    #[test]
+    fn mega_scc_batch_demotion_and_bounded_fallback_preserve_invariants_and_nonces()
+    -> ApesResult<()> {
+        let reg = linear_registry(&[1, 2, 3, 4])?;
+
+        // Build a synthetic mega-SCC chaining 12 overlapping 3-cycles across apps 1, 2, 3
+        // plus trapped single-opinion bucket txs and a same-sender nonced pair!
+        let mut txs = Vec::new();
+        let mut next_id = 1u64;
+        let mut idx = 0u32;
+        for k in 0..12u64 {
+            let hi = 1_000 - k * 10;
+            let lo = 10 + k;
+            txs.push(make_tx(
+                next_id,
+                idx,
+                100 + k,
+                if k == 0 { Some(0) } else { None },
+                u128::from(k),
+                decl(&[(1, hi), (2, lo)]),
+            ));
+            next_id += 1;
+            idx += 1;
+            txs.push(make_tx(
+                next_id,
+                idx,
+                100 + k,
+                if k == 0 { Some(1) } else { None },
+                u128::from(20 + k),
+                decl(&[(2, hi), (3, lo)]),
+            ));
+            next_id += 1;
+            idx += 1;
+            txs.push(make_tx(
+                next_id,
+                idx,
+                300 + k,
+                None,
+                u128::from(40 + k),
+                decl(&[(3, hi), (1, lo)]),
+            ));
+            next_id += 1;
+            idx += 1;
+        }
+        // Trapped single-opinion bucket txs on app 1 (scores 200, 500, 800) + external tx on app 4:
+        for s in [200u64, 500, 800] {
+            txs.push(make_tx(next_id, idx, 900 + s, None, 300, decl(&[(1, s)])));
+            next_id += 1;
+            idx += 1;
+        }
+        txs.push(make_tx(next_id, idx, 999, None, 5, decl(&[(4, 50)])));
+
+        let seq_dag = resolve(&reg, &txs, &EngineConfig::default())?;
+        seq_dag.check_invariants()?;
+        assert_eq!(seq_dag.sccs_detected, 1);
+        assert!(seq_dag.demotions_applied >= 10);
+
+        for policy in [
+            CycleResolutionPolicy::BaselinePriorityFeeDemotion,
+            CycleResolutionPolicy::AsymmetricCycleBlame,
+        ] {
+            // 1. Batch demotion (`demotion_batch_size = 8`) drastically reduces Tarjan rescans
+            //    while upholding all DAG, wave/lane, receipt, and permutation invariants:
+            let batch_cfg = EngineConfig {
+                cycle_policy: policy,
+                demotion_batch_size: 8,
+                partition_lanes: true,
+                ..EngineConfig::default()
+            };
+            let batch_dag = resolve(&reg, &txs, &batch_cfg)?;
+            batch_dag.check_invariants()?;
+            assert!(batch_dag.demotions_applied < seq_dag.demotions_applied);
+            assert_eq!(batch_dag.sccs_fallback_collapsed, 0);
+
+            let mut rev = txs.clone();
+            rev.reverse();
+            let batch_rev = resolve(&reg, &rev, &batch_cfg)?;
+            batch_rev.check_invariants()?;
+            assert_eq!(batch_rev.execution_order, batch_dag.execution_order);
+            assert_eq!(batch_rev.receipts, batch_dag.receipts);
+
+            // 2. Hard per-block demotion cap (`max_demotions_per_block = Some(3)`) cleanly
+            //    collapses residual cycles to Default Order in `<= 3` iterations while keeping
+            //    mandatory nonces (`tx 1 -> tx 2`) and single-opinion bucket order (`800 -> 500 -> 200`)!
+            let cap_cfg = EngineConfig {
+                cycle_policy: policy,
+                max_demotions_per_block: Some(3),
+                partition_lanes: true,
+                ..EngineConfig::default()
+            };
+            let cap_dag = resolve(&reg, &txs, &cap_cfg)?;
+            cap_dag.check_invariants()?;
+            assert_eq!(cap_dag.demotions_applied, 3);
+            assert!(cap_dag.sccs_fallback_collapsed >= 1);
+
+            let cap_rev = resolve(&reg, &rev, &cap_cfg)?;
+            cap_rev.check_invariants()?;
+            assert_eq!(cap_rev.execution_order, cap_dag.execution_order);
+            assert_eq!(cap_rev.receipts, cap_dag.receipts);
+        }
+
+        // 3. Isolated Figure-6 3-tx cycle is 100% unchanged when `demotion_batch_size = 64`:
+        let fig6 = [
+            make_tx(1, 0, 1, None, 100, decl(&[(1, 0)])),
+            make_tx(2, 1, 2, None, 0, decl(&[(1, 100), (2, 0)])),
+            make_tx(3, 2, 2, None, 2, decl(&[(1, 0), (3, 100)])),
+            make_tx(4, 3, 2, None, 2, decl(&[(2, 100), (3, 0)])),
+        ];
+        let fig6_seq = resolve(&reg, &fig6, &EngineConfig::default())?;
+        let fig6_bat = resolve(
+            &reg,
+            &fig6,
+            &EngineConfig {
+                demotion_batch_size: 64,
+                ..EngineConfig::default()
+            },
+        )?;
+        assert_eq!(fig6_seq.execution_order, fig6_bat.execution_order);
+        assert_eq!(fig6_seq.receipts, fig6_bat.receipts);
         Ok(())
     }
 }

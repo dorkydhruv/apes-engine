@@ -23,13 +23,15 @@ pub mod interaction;
 pub mod primitives;
 pub mod reason;
 pub mod resolve;
+pub mod runtime;
 pub mod scc;
 pub mod scoring;
 pub mod tx;
 
-pub use config::{CycleResolutionPolicy, EngineConfig};
+pub use config::{CycleResolutionPolicy, EngineConfig, MultiOpinionFeeFloor};
 pub use dag::{
-    AbortedTx, DagEdge, DagEdgeKind, NonceGapTx, ResolvedDag, StaleNonceTx, TxSequencingReceipt,
+    AbortedTx, DagEdge, DagEdgeKind, DecodedReceiptStatusByte, NonceGapTx, ResolvedDag,
+    SequencingProvenance, StaleNonceTx, TxSequencingReceipt,
 };
 pub use error::{ApesError, ApesResult};
 pub use interaction::{AppInteraction, DeclaredMethod, InteractionDeclaration, OpinionScope};
@@ -39,8 +41,12 @@ pub use primitives::{
 };
 pub use reason::{AbortReason, OrderingReason};
 pub use resolve::{resolve, resolve_with_base_nonces};
+pub use runtime::{
+    ExecutionFrame, FrameCheckOutcome, SHORT_CALLDATA_SENTINEL, ShortCalldataPolicy,
+    check_execution_frame,
+};
 pub use scoring::{
-    AppPreferences, MethodMatcher, PreferenceRegistry, PreferenceRow, ScopeFilter,
-    ScoreAggregation, ScoringClause, SenderFilter,
+    AppPreferences, LinearScore128, MethodMatcher, Mip605Clause, PreferenceRegistry, PreferenceRow,
+    ScopeFilter, ScoreAggregation, ScoringClause, SenderFilter, eval_linear_i256,
 };
 pub use tx::{DemotionGuardrail, SequencedTx};

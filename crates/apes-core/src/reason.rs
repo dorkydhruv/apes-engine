@@ -42,6 +42,13 @@ pub enum AbortReason {
         actual_rank: u32,
         worst_allowed_rank: u32,
     },
+    /// Sub-slot rank-slippage TTL: transaction slipped more than `max_slippage` positions
+    /// behind its baseline priority-fee Default Order rank.
+    ExceededMaxRankSlippage {
+        default_rank: u32,
+        actual_rank: u32,
+        max_slippage: u32,
+    },
     /// Expected contiguous account nonce predecessor was absent from the slot proposal set
     /// (e.g., delayed or dropped across Cadence concurrent proposers).
     MissingNoncePredecessor {

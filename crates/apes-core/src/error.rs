@@ -55,6 +55,15 @@ pub enum ApesError {
     #[error("application preferences were looked up for {expected} but describe {actual}")]
     AppIdMismatch { expected: AppId, actual: AppId },
 
+    #[error(
+        "clause score a*v + b overflows int128 bounds for slope={slope}, intercept={intercept}, param={param}"
+    )]
+    ScoreOverflow {
+        slope: i128,
+        intercept: i128,
+        param: u64,
+    },
+
     #[error("invalid hex identifier: {0}")]
     InvalidHex(String),
 
