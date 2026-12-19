@@ -601,3 +601,133 @@ fn property_asymmetric_blame_blocks_cyclic_helper_bridges_and_single_opinion_sco
     assert!(pos_x < pos_y);
     Ok(())
 }
+
+// ============================================================================
+// 4. APES-06 Batch Demotion & Hard Per-Block Cap Strict Permutation Invariance
+// ============================================================================
+
+#[test]
+fn property_batch_demotion_and_cap_fallback_strict_permutation_invariance() -> ApesResult<()> {
+    let reg = linear_registry(&[0, 1, 2, 3, 4, 5])?;
+    let mut rng = Rng::new(0xA9E5_06BA_7C64);
+
+    for trial in 0..400 {
+        let n = 14 + ((rng.next_u64() % 18) as usize); // 14..=31 txs per trial (rich multi-SCCs)
+        let mut txs = Vec::with_capacity(n);
+        let mut sender_nonces = [0u64; 8];
+
+        for i in 0..n {
+            let id = (i as u64) + 1;
+            let idx = u32::try_from(i).unwrap_or(0);
+            let sender_slot = (rng.next_u64() % 8) as usize;
+            let sender = (sender_slot as u64) + 1;
+            let nonce = if rng.next_u64() % 3 == 0 {
+                let nc = sender_nonces[sender_slot];
+                sender_nonces[sender_slot] += 1;
+                Some(nc)
+            } else {
+                None
+            };
+            let fee = u128::from(rng.next_u64() % 50);
+
+            let kind = rng.next_u64() % 10;
+            let interactions = if kind == 0 {
+                InteractionDeclaration::Wildcard
+            } else if kind <= 4 {
+                // Single-opinion (eligible for twin-bucket condensation when un-nonced)
+                decl(&[(rng.next_u64() % 6, (rng.next_u64() % 6) * 20)])
+            } else {
+                // Multi-opinion across 2 or 3 apps to form multiple overlapping & disjoint SCCs
+                let deg = if kind <= 8 { 2 } else { 3 };
+                let mut apps = BTreeSet::new();
+                while apps.len() < deg {
+                    apps.insert(rng.next_u64() % 6);
+                }
+                let pairs: Vec<(u64, u64)> = apps
+                    .into_iter()
+                    .map(|a| (a, (rng.next_u64() % 6) * 20))
+                    .collect();
+                decl(&pairs)
+            };
+
+            let mut tx = make_tx(id, idx, sender, nonce, fee, interactions);
+            if rng.next_u64() % 9 == 0 {
+                tx.guardrail.max_rank_slippage = Some((rng.next_u64() % 6) as u32);
+            }
+            txs.push(tx);
+        }
+
+        let mut shuffled = txs.clone();
+        for k in (1..shuffled.len()).rev() {
+            let j = (rng.next_u64() as usize) % (k + 1);
+            shuffled.swap(k, j);
+        }
+
+        let policy = if trial % 2 == 0 {
+            CycleResolutionPolicy::BaselinePriorityFeeDemotion
+        } else {
+            CycleResolutionPolicy::AsymmetricCycleBlame
+        };
+
+        let configs = [
+            // Adaptive batch demotion (`batch_size = 64`)
+            EngineConfig {
+                cycle_policy: policy,
+                demotion_batch_size: 64,
+                enable_guardrails: true,
+                partition_lanes: true,
+                ..EngineConfig::default()
+            },
+            // Hard DoS cap (`cap = 0` or `cap = 1` or `cap = 2` -> forces `collapse_scc_to_default_order`
+            // across multiple simultaneous SCCs!)
+            EngineConfig {
+                cycle_policy: policy,
+                demotion_batch_size: 1,
+                max_demotions_per_block: Some((trial % 3) as u32),
+                enable_guardrails: true,
+                partition_lanes: true,
+                ..EngineConfig::default()
+            },
+            // Combined `batch_size = 64` + `max_demotions_per_block = Some(1)`
+            EngineConfig {
+                cycle_policy: policy,
+                demotion_batch_size: 64,
+                max_demotions_per_block: Some(1),
+                enable_guardrails: true,
+                partition_lanes: true,
+                ..EngineConfig::default()
+            },
+        ];
+
+        for cfg in &configs {
+            let dag = resolve(&reg, &txs, cfg)?;
+            dag.check_invariants()?;
+
+            let dag_shuf = resolve(&reg, &shuffled, cfg)?;
+            dag_shuf.check_invariants()?;
+
+            assert_eq!(
+                dag_shuf.execution_order, dag.execution_order,
+                "trial {trial} execution_order diverged under shuffle for cfg {cfg:?}"
+            );
+            assert_eq!(
+                dag_shuf.receipts, dag.receipts,
+                "trial {trial} receipts diverged under shuffle for cfg {cfg:?}"
+            );
+            assert_eq!(
+                dag_shuf.aborted, dag.aborted,
+                "trial {trial} aborted diverged under shuffle for cfg {cfg:?}"
+            );
+            assert_eq!(dag_shuf.waves, dag.waves);
+            assert_eq!(dag_shuf.lanes, dag.lanes);
+            assert_eq!(dag_shuf.sccs_detected, dag.sccs_detected);
+            assert_eq!(dag_shuf.demotions_applied, dag.demotions_applied);
+            assert_eq!(
+                dag_shuf.sccs_fallback_collapsed,
+                dag.sccs_fallback_collapsed
+            );
+        }
+    }
+
+    Ok(())
+}
