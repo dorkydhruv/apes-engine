@@ -14,30 +14,30 @@ cargo run --release -p apes-bench --example latency_report
 
 | ID | Attack / Edge Case | MIP 605 Surface | Severity / Nature |
 |---|---|---|---|
-| **APES-06** | Consensus Slot-Budget DoS via Block-Wide 1-Mega-SCC Cascade (`776 ms` at 50k txs) | §3.3.5 (Sequential Single-Victim Cycle Demotion) | **Critical (Consensus Liveness / Slot Budget DoS)** — `834` sequential mega-SCC Tarjan rescans blow a `100 ms` Cadence slot budget by `~7.8x`; reduced `21.5x` (`36.39 ms`) via batch/bounded demotion |
-| **APES-02** | `AllOtherSelectors` & `min`-Score Evasion via `< 4`-Byte Calldata (`receive` / `fallback`) | §§3.2, 3.4.1, 3.4.2 | **High (Protocol Check Bypass)** — allows state-mutating frames on catch-all apps to bypass `interaction_list` & `U_A(t) = min` |
-| **APES-04** | Zero-Helper Nonce-Chain Collateral Demotion of Pure Single-Opinion CLOB `CANCEL`s | §§3.3.3, 3.3.5 | **High (Economic / Market-Maker Sniping)** — strips single-opinion cancel protection with zero helper contracts |
-| **APES-03** | Signed `__int128` Intermediate Multiplication Overflow & Negative-Slope `min` Clamping | §3.2 (`register` & `LinearScore`) | **High (Client Consensus UB / Score Collapse)** — passes `register()` yet overflows 128-bit `a * v` before `+ b` |
-| **APES-01** | Unilateral `Single -> Multi` Scope Spoofing via Uncalled Dummy App & `S`-Set Keeper Split | §§3.1, 3.2 (`Clause` 4-branch matrix) | **Medium-High (Preference Inversion)** — permissionless `register()` lets any caller pick `max(single*, multi*)` |
+| **APES-06** | Consensus Slot-Budget DoS via Block-Wide 1-Mega-SCC Cascade (`776 ms` at 50k txs) | §3.3.5 (Sequential Single-Victim Cycle Demotion) | **Critical (Consensus Liveness / Slot Budget DoS)** — `834` sequential mega-SCC Tarjan rescans blow a `100 ms` Cadence slot budget by `~7.8x`; bounded to `36.39–42.83 ms` via explicit §3.3.5 latency relaxations |
+| **APES-03** | Signed `__int128` Intermediate Multiplication Overflow & Negative-Slope `min` Clamping | §3.2 (`register` & `LinearScore`) | **High (Signed Overflow UB / Score Collapse)** — passes endpoint `register()` checks yet overflows signed 128-bit `a * v` before `+ b` |
+| **APES-02** | Declaration-vs.-Frame Gap on `< 4`-Byte Vault/Wrapper Calldata (`receive` / `fallback`) | §§3.2, 3.4.1, 3.4.2 | **High (Catch-All / `min`-Score Bypass)** — multi-frame tx executing a declared 4-byte call + `0`-byte `receive()` frame bypasses `AllOtherSelectors` |
+| **APES-04** | Zero-Helper Nonce-Coupled Collateral Demotion of Single-Opinion CLOB `CANCEL`s | §§3.3.3, 3.3.5 | **High (Market-Maker Sniping)** — 3-tx cycle through `tx_0 -(nonce)-> tx_1` drags a `500 gwei` single-opinion cancel behind a `101 gwei` sniper |
+| **APES-01** | Clause-Design Hazard: `Single -> Multi` Scope Classification When `multi* > single*` | §§3.1, 3.2 (`Clause` 4-branch matrix) | **Conditional Medium (Clause Lint)** — when unused upper-bound declarations are permitted and an app sets `multi* > single*`, callers can select `multi*` |
 | **APES-05** | The Static Declaration Dilemma: State-Dependent Frame-Revert Griefing vs. Superset Demotion | §§3.1, 3.3.5, 3.4.2, 3.4.3 | **Medium (Router / Aggregator UX & Gas Griefing)** — catch-22 between §3.4.2 frame revert and multi-opinion cycle demotion |
 
 ---
 
-## Finding 1 (`APES-02`): `AllOtherSelectors` & `min`-Score Evasion via `< 4`-Byte Calldata Frames
+## Finding 1 (`APES-02`): Declaration-vs.-Frame Gap on `< 4`-Byte Vault/Wrapper Calldata (`receive` / `fallback`)
 
 ### 1. Attack / Edge Case Summary
-- **Precondition:** An opinionated contract $A$ (e.g., a native-MON vault/PropAMM with `receive()` or a gas-optimized orderbook accepting compact 1–3 byte opcode payloads in `fallback(bytes)`) registers a high-priority administrative/cancel selector (`Exact(cancel) -> +1,000,000`) alongside `AllOtherSelectors -> 0`, expecting `AllOtherSelectors` and $U_A(t) = \min_{m} \text{score}(m)$ to bound every state-mutating trade call to score $\le 0$.
-- **What breaks:** Under MIP 605 §3.4.1, a non-static execution frame's method is defined as the first 4 bytes of calldata; **if calldata is shorter than 4 bytes (`0..=3` bytes), the frame is treated as having "no method" and §3.4.2 skips the protocol method check**. An attacker can declare *only* `(A, [cancel])` (or even `interaction_list = []`), omit the trade call so $U_A(t) = \min\{+1{,}000{,}000\} = +1{,}000{,}000$, sequence ahead of high-fee swaps, and execute a `< 4`-byte non-static `receive()` / `fallback()` trade frame on $A$ without reverting.
+- **Precondition:** An opinionated native-MON vault, liquid-staking wrapper, or hook contract $A$ exposes a non-static `< 4`-byte entrypoint (`receive() external payable` with `0`-byte calldata, or a compact `1..=3`-byte `fallback()`) alongside a high-priority 4-byte administrative/cancel selector (`Exact(cancelWithdraw) -> +1,000,000`) and a catch-all clause (`AllOtherSelectors -> 0`), expecting $U_A(t) = \min_{m} \text{score}(m)$ to clamp any transaction that also deposits/trades on $A$ down to score $\le 0$.
+- **What breaks (Declaration-vs.-Frame Gap):** Under MIP 605 §3.4.1, a non-static execution frame's method is defined as the first 4 bytes of calldata; **if calldata is shorter than 4 bytes (`0..=3` bytes), the frame is classified as having "no method" and §3.4.2 skips the method check**. Even if a caller **actually executes** their declared 4-byte `cancelWithdraw` frame (so every declared selector is genuinely invoked!) and then executes a `0`-byte `receive()` deposit/mint frame on $A$ in the same transaction, the `receive()` frame bypasses `AllOtherSelectors` and leaves $U_A(t) = \min\{+1{,}000{,}000\} = +1{,}000{,}000$.
 
 ### 2. Minimal Reproducible Counterexample
 Implemented in [`poc2_short_calldata_catchall_evasion`](file:///Users/dhruv/dev/apes-engine/crates/apes-sim/src/attacks.rs) and [`runtime.rs`](file:///Users/dhruv/dev/apes-engine/crates/apes-core/src/runtime.rs):
-- **Preferences on `A`:** `Exact(CANCEL) -> +1,000,000`; `AllOtherSelectors -> 0`.
+- **Preferences on Vault `A`:** `Exact(CANCEL) -> +1,000,000`; `AllOtherSelectors -> 0`.
 - **Transactions:**
   - `tx_victim` (`priority_fee = 100 gwei`): declares `[(A, [SWAP])]`, scores $M(\text{victim}, A) = 0$.
   - `tx_attacker` (`priority_fee = 1 gwei`): declares `[(A, [CANCEL])]`, scores $M(\text{attacker}, A) = +1{,}000{,}000$.
-- **Unanimity & Runtime Trace:**
+- **Multi-Frame Runtime Trace:**
   - Unanimity edge `tx_attacker -> tx_victim` places `tx_attacker` at rank `0` despite paying `100x` lower fee.
-  - At runtime, `tx_attacker` never calls `CANCEL`; it invokes `CALL(target = A, calldata = 0x0103e8)` (`3` bytes). Under §3.4.1/§3.4.2 (`ShortCalldataPolicy::BypassPerMip605`), `check_execution_frame` permits the frame (`AllowedShortCalldataBypass`).
+  - At runtime, Frame 1 invokes the declared 4-byte `CANCEL` (`AllowedDeclared`), and Frame 2 invokes `CALL(target = A, calldata = "", value > 0)` (`0`-byte `receive()`). Under §3.4.1/§3.4.2 (`ShortCalldataPolicy::BypassPerMip605`), `check_execution_frame` permits Frame 2 (`AllowedShortCalldataBypass`) without clamping $U_A(t)$ to `0`.
 
 ### 3. Proposed Fix / Guardrail
 - **Protocol Rule Update (§3.4.1 / §3.4.2):** Define a reserved fallback/short-calldata sentinel (e.g., `SHORT_CALLDATA_SENTINEL` or a dedicated `receive_or_short_fallback` flag in `interaction_list`). Whenever an opinionated application has an active `AllOtherSelectors` catch-all clause, **any non-static `< 4`-byte calldata frame targeting $A$ must match `AllOtherSelectors`**: if undeclared, the frame reverts immediately before running code; if declared alongside `CANCEL`, $U_A(t) = \min(+1{,}000{,}000, 0) = 0$, restoring `tx_victim` (`100 gwei > 1 gwei`) to rank `0` (`ShortCalldataPolicy::EnforceCatchAllOnShortCalldata`).
@@ -73,7 +73,7 @@ Implemented in [`poc4_nonce_collateral_demotion_and_amplification`](file:///User
 
 ### 1. Attack / Edge Case Summary
 - **Precondition (Part A — Consensus Arithmetic Hazard):** Under MIP 605 §3.2, `LinearScore` stores `int128 slope` ($a_i$) and `int128 intercept` ($b_i$), and `register()` reverts unless both $b_i$ and $a_i \cdot \text{max\_parameter} + b_i$ fit inside `int128` ($[-2^{127}, 2^{127}-1]$).
-- **What breaks:** Endpoint validity ($v = 0$ and $v = \text{max\_parameter}$ fitting in `int128`) **does not imply that the intermediate product $a_i \cdot v$ fits in `int128`**! When $a_i$ and $b_i$ have opposite signs, $a_i \cdot v$ can reach $2^{128} - 2$ before adding $b_i = -2^{127}$ brings the sum back into `int128`. In a C++ execution client evaluating `(a_i * (__int128)v) + b_i` directly in signed `__int128`, **this triggers signed integer overflow Undefined Behavior (UB)**; in a saturating `i128` client it collapses distinct parameters into exact score ties; and in a checked `i128` client it panics/aborts block translation on a validly `register()`ed clause.
+- **What breaks:** Endpoint validity ($v = 0$ and $v = \text{max\_parameter}$ fitting in `int128`) **does not imply that the intermediate product $a_i \cdot v$ fits in signed `int128`**! When $a_i$ and $b_i$ have opposite signs, $a_i \cdot v$ can reach $2^{128} - 2$ before adding $b_i = -2^{127}$ brings the sum back into `int128`. In a C++ execution client evaluating `(a_i * (__int128)v) + b_i` directly in **signed** `__int128`, **this triggers signed integer overflow Undefined Behavior (UB)** (note: unsigned `unsigned __int128` modular arithmetic wraps cleanly mod $2^{128}$ without UB, whereas saturating signed `i128` collapses distinct parameters into score ties and checked `i128` aborts translation on a validly `register()`ed clause).
 - **Precondition & Failure Mode (Part B — Negative-Slope `min` Clamping):** When a clause uses a negative slope ($a_1 < 0$, ranking tighter liquidation spreads/slippage $v$ higher) alongside an auxiliary method on the same app with constant score $b_2$, $U_A(t) = \min_m \text{score}(m)$ clamps all $v$ where $a_1 v + b_1 > b_2$ down to $b_2$, erasing real economic spread improvements into a `FeeTieBreak` gas auction.
 
 ### 2. Minimal Reproducible Counterexample
@@ -91,10 +91,10 @@ Implemented in [`poc3_int128_intermediate_overflow_and_min_clamping`](file:///Us
 
 ---
 
-## Finding 4 (`APES-01`): Unilateral `Single -> Multi` Scope Spoofing & `S`-Set Keeper Splitting
+## Finding 4 (`APES-01`): Conditional Clause-Design Hazard (`multi* > single*`) & `S`-Set Keeper Splitting
 
 ### 1. Attack / Edge Case Summary
-- **Precondition:** MIP 605 §3.2 lets each clause define four separate `LinearScore` branches (`singleInSet`, `singleOutOfSet`, `multiInSet`, `multiOutOfSet`). Meanwhile, `register()` is permissionless, and `interaction_list` is an upper-bound *may-call* list (declaring an app does not require calling it at runtime).
+- **Precondition (Conditional on two requirements):** (a) MIP 605 treats `interaction_list` strictly as an upper-bound *may-call* list (permitting declared entries that receive `0` runtime calls), **and** (b) an application author registers a non-monotone §3.2 clause where `multiOutOfSet(v) > singleOutOfSet(v)` (or `multiInSet(v) > singleInSet(v)`).
 - **What breaks:**
   1. **Unilateral `Single -> Multi` Upgrade:** Any sender can convert a single-opinion transaction on $A$ into a multi-opinion transaction at negligible declaration-gas cost—and **zero runtime execution change**—by appending a self-deployed dummy opinionated contract $Z$ to `interaction_list`. Consequently, if an app configures `multiOutOfSet(v) > singleOutOfSet(v)` anywhere on $[0, \text{max\_parameter}]$ (e.g., steep negative parameter penalty on `singleOutOfSet` paired with a flat router score on `multiOutOfSet`), callers with bad parameters $v$ spoof `multiOutOfSet` to front-run better-parameterized single-app users.
   2. **`S`-Set Two-EOA Splitting:** Setting `multiInSet = 0` on an oracle update prevents a keeper $k \in S$ from bundling an atomic cross-app trade in the *same* transaction, but in a 400 ms batch slot $k \in S$ can submit a pure single-opinion update (`singleInSet = +1,000,000`, immune to cycle demotion) from EOA 1 and a slightly higher-fee swap from an unlinked EOA 2 ($\notin S$), capturing the immediate post-update slot `[keeper_update, accomplice_swap, retail_swap]`.
@@ -133,7 +133,7 @@ Implemented in [`poc5_state_dependent_branch_revert_griefing`](file:///Users/dhr
 
 ### 1. Attack / Edge Case Summary
 - **Precondition:** MIP 605 §3.3.5 specifies strictly **sequential, one-victim-at-a-time** cycle demotion: while any cyclic component exists, select the single lowest-Default-Order candidate $d$, strip links between $D = \{d\} \cup (\text{nonce\_successors}(d) \cap Y)$ and $Y \setminus D$, and recompute SCCs.
-- **What breaks:** On localized cycles (`391` disjoint Figure-6 SCCs / `1,666` demotions or `958` multi-hop SCCs / `2,000` demotions at `50,000` txs), incremental subset Tarjan solves the entire `50,000`-tx block in **`29.3–33.3 ms`** (`--release`). However, an attacker can engineer `5%` of block transactions (`834` 3-tx helper cycles spanning from score `u32::MAX - 1` down to `100`) to trap `~47,500` innocent single-opinion swaps into **one block-wide mega-SCC** (`CyclicProfile::GlobalCascade { pct: 5 }`). Peeling off **one** $D$ per iteration leaves `|Y \ D| ≈ 50,000` intact across all `834` sequential Tarjan rescans (`~0.93 ms` per rescan), pushing block-translation latency to **`775.99–783.01 ms` p50** — **exceeding a `100 ms` Cadence slot budget by `~7.8x`**.
+- **What breaks (How `5%` of Txs Merge `~47,500` Swaps Into 1 SCC):** On localized cycles (`391` disjoint Figure-6 SCCs / `1,666` demotions or `958` multi-hop SCCs / `2,000` demotions at `50,000` txs), incremental subset Tarjan solves the entire `50,000`-tx block in **`29.3–33.3 ms`** (`--release`). Why does `CyclicProfile::GlobalCascade { pct: 5 }` behave so differently? On any market $M$, single-opinion swaps with distinct scores already form a top-to-bottom directed preference chain (`score_max -> ... -> score_min`). An attacker does **not** need an edge to each swap: placing one multi-app tx above `score_max`, one below `score_min`, and bridging back (`y_bot -> h -> c_top`) makes **every single-opinion swap sandwiched on that market mutually reachable**, collapsing the whole market chain into the same SCC. Linking `834` such 3-tx bridges (`5%` of the block) across markets merges `~47,500` vertices into **one block-wide mega-SCC**. Peeling off **one** $D$ per iteration leaves `|Y \ D| ≈ 50,000` intact across all `834` sequential Tarjan rescans (`~0.93 ms` per rescan), pushing block-translation latency to **`775.99–783.01 ms` p50** — **exceeding a `100 ms` Cadence slot budget by `~7.8x`**.
 
 ### 2. Reproducible `--release` Benchmark (`cargo run --release -p apes-bench --example latency_report`)
 
@@ -198,8 +198,10 @@ Expose an optional 2-field sequencing TTL header on APES transactions (`abort_on
 ### 1. Lesson & APES + Cadence MCP Gap
 BAM relies on TEE enclave privacy so a single slot leader cannot inspect and selectively drop an urgent oracle update or maker cancel. Under Monad's public **Cadence Multiple Concurrent Proposers ($P = 5$)** without TEEs, a keeper sending an `ORACLE_UPDATE` to only $k = 1$ proposer grants that proposer a temporary exclusion monopoly (which an arbitrageur can bribe with probability $q$). Broadcasting duplicate `(sender, nonce)` copies to $k > 1$ proposers defeats single-proposer censorship ($P(\text{excluded}) = q^k$), **but** if Monad bills full execution gas for duplicate copies across concurrent proposer lists, keepers pay up to a `5x` censorship-resistance tax.
 
-### 2. Reproducible Simulation (`simulate_cadence_censorship_tax`, $P = 5$, 500 Slots/Point)
-We simulate a 100-market maker portfolio (`$500` LVR loss per sniped slot; `45,000` primary update execution gas vs. `4,000` bytes/sig-verify translation gas per deduplicated MCP copy at `100 gwei`, `$200/MON`), merging surviving proposals and running `apes_core::resolve`:
+### 2. Reproducible Simulation (`simulate_cadence_censorship_tax`, $P = 5$, 500 Slots/Point — Simulated RFC Fee Assumption)
+> **Note on Fee Schedule Assumption:** Monad has not finalized a duplicate-inclusion gas schedule for Cadence MCP. The `4,000`-gas header/sig-verify figure below is a **simulated RFC proposal** modeled to quantify how much censorship tax keepers save compared to unrefunded `45,000` execution-gas billing on redundant `(sender, nonce)` copies.
+
+I simulated a 100-market maker portfolio (`$500` LVR loss per sniped slot; `45,000` primary update execution gas vs. a simulated `4,000` bytes/sig-verify translation fee per deduplicated MCP copy at `100 gwei`, `$200/MON`), merging surviving proposals and running `apes_core::resolve`:
 
 | Collusion $q$ | Fanout $k$ | Sniped Slots | Snipe Rate | Avg Gas (Unrefunded) | Avg Gas (Dedup Refund) | Portfolio Cost/Slot (Unrefunded) | Portfolio Cost/Slot (Dedup) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -262,6 +264,6 @@ Requiring un-whitelisted **multi-opinion** transactions (`ScopeFilter::MultiOpin
 | `MultiOpinionFeeFloor` (`F_floor = 35 gwei/gas`) | **105** | **15,750,000** | 0 | `true` | `true` | **`true`** |
 | `MultiOpinionFeeFloor (35)` + Quadratic Decl Gas `G_decl(m)` | **105** | **16,926,000** | **33,600** | `true` | `true` | **`true`** |
 
-### 3. Proposed Protocol Upgrade
-1. **Dynamic Multi-Opinion Score-Band Fee Floor:** Clamp un-whitelisted (`tx.sender ∉ S`) multi-opinion scores above neutral `0` unless `tx.priority_fee >= F_floor` (e.g., `F_floor = max(base_floor, p75_market_tip / 3)`), making Figure-6 cycles strictly more expensive than outbidding the victim honestly while keeping single-opinion cancels free.
+### 3. Proposed Protocol Upgrade & Collateral Trade-Off
+1. **Dynamic Multi-Opinion Score-Band Fee Floor (Trade-Off Aware):** Clamp un-whitelisted (`tx.sender ∉ S`) multi-opinion scores above neutral `0` unless `tx.priority_fee >= F_floor`, making `0-gwei` Figure-6 cycles negative-EV while keeping single-opinion retail cancels free. *Trade-off:* Setting `F_floor` too aggressively imposes collateral tip floors on legitimate un-whitelisted multi-pool DEX routers during low-congestion blocks, so `F_floor` should track active market tip percentiles (or pair with moderate superlinear declaration gas) rather than a high static constant.
 2. **Superlinear Multi-App Declaration Intrinsic Gas:** Bill `G_decl(m) = 2,400 * m + 3,200 * m * (m - 1)` intrinsic gas for `m` declared opinionated contracts (`2,400` gas for `m = 1`; `11,200` gas/tx = `33,600` gas across a 3-tx Figure-6 bundle; `48,000` gas for `m = 4`), pricing multi-app Tarjan SCC work directly at block admission.

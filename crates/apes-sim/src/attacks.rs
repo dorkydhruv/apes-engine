@@ -257,8 +257,11 @@ pub fn poc2_short_calldata_catchall_evasion() -> ApesResult<AttackPocSummary> {
             methods: vec![DeclaredMethod::new(selectors::SWAP, 0)],
         }]),
     );
-    // Attacker declares ONLY `CANCEL` (+1,000,000, omitting swap/fallback so `min` stays +1,000,000!),
-    // pays 1 gwei, and at runtime invokes a 3-byte compact `fallback()` trade frame `[0x01, 0x03, 0xe8]`.
+    // Attacker interacts with a native-MON vault/wrapper that exposes `receive() external payable`
+    // (0-byte calldata) alongside a high-priority 4-byte `CANCEL` method (+1,000,000).
+    // Even when the attacker ACTUALLY EXECUTES the declared 4-byte `CANCEL` frame first and then
+    // executes a 0-byte `receive()` deposit/mint frame in the same transaction, §3.4.1 treats
+    // `< 4`-byte frames as having "no method", bypassing `AllOtherSelectors` and keeping `min = +1,000,000`.
     let attacker = tx_with(
         2,
         1,
@@ -278,21 +281,32 @@ pub fn poc2_short_calldata_catchall_evasion() -> ApesResult<AttackPocSummary> {
     )?;
     let front_ran = rank_of(&dag.execution_order, 2) < rank_of(&dag.execution_order, 1);
 
-    let short_trade_frame = ExecutionFrame::call_short(vault_amm.clone(), &[0x01, 0x03, 0xe8]);
-    let mip_outcome = check_execution_frame(
+    // Multi-frame execution: Frame 1 invokes declared 4-byte `CANCEL`; Frame 2 invokes 0-byte `receive()`.
+    let declared_cancel_frame =
+        ExecutionFrame::call_selector(vault_amm.clone(), selectors::CANCEL, None);
+    let receive_deposit_frame = ExecutionFrame::call_short(vault_amm.clone(), &[]);
+    let frame1_outcome = check_execution_frame(
         &reg,
         &attacker,
-        &short_trade_frame,
+        &declared_cancel_frame,
         ShortCalldataPolicy::BypassPerMip605,
     );
-    let exploit_ok = front_ran && mip_outcome == FrameCheckOutcome::AllowedShortCalldataBypass;
+    let frame2_mip_outcome = check_execution_frame(
+        &reg,
+        &attacker,
+        &receive_deposit_frame,
+        ShortCalldataPolicy::BypassPerMip605,
+    );
+    let exploit_ok = front_ran
+        && frame1_outcome == FrameCheckOutcome::AllowedWithDeclaredParam { declared_param: 0 }
+        && frame2_mip_outcome == FrameCheckOutcome::AllowedShortCalldataBypass;
 
-    // Mitigation: `EnforceCatchAllOnShortCalldata` reverts undeclared `< 4`-byte frames, and
-    // declaring `SHORT_CALLDATA_SENTINEL` pulls `U_A(attacker) = min(+1_000_000, 0) = 0`!
+    // Mitigation: `EnforceCatchAllOnShortCalldata` reverts undeclared `< 4`-byte frames on catch-all
+    // contracts, and declaring `SHORT_CALLDATA_SENTINEL` pulls `U_A(attacker) = min(+1_000_000, 0) = 0`.
     let hardened_outcome = check_execution_frame(
         &reg,
         &attacker,
-        &short_trade_frame,
+        &receive_deposit_frame,
         ShortCalldataPolicy::EnforceCatchAllOnShortCalldata,
     );
     let compliant_attacker = tx_with(
@@ -319,15 +333,15 @@ pub fn poc2_short_calldata_catchall_evasion() -> ApesResult<AttackPocSummary> {
 
     Ok(AttackPocSummary {
         id: "APES-02",
-        title: "AllOtherSelectors & min-Score Evasion via <4-Byte Calldata Frames",
+        title: "Declaration-vs.-Frame Gap on <4-Byte Vault/Wrapper Calldata (receive / fallback)",
         mip_sections: "MIP 605 §§3.2, 3.4.1, 3.4.2",
         exploit_reproduced: exploit_ok,
         mitigation_verified: mitigation_ok,
         vulnerable_trace:
-            "Attacker declares only CANCEL (+1,000,000, 1 gwei), sequences ahead of SWAP (0, 100 gwei), and executes a 3-byte fallback trade that §3.4.1 exempts from §3.4.2"
+            "Multi-frame tx executes declared 4-byte CANCEL (+1,000,000, 1 gwei) AND a 0-byte receive() vault deposit frame; §3.4.1 classifies <4-byte calldata as 'no method', bypassing AllOtherSelectors (0) and front-running 100-gwei SWAP"
                 .to_owned(),
         mitigated_trace:
-            "EnforceCatchAllOnShortCalldata reverts undeclared <4-byte frames on catch-all apps; declaring SHORT_CALLDATA_SENTINEL clamps min(+1,000,000, 0) = 0 so 100-gwei victim wins"
+            "EnforceCatchAllOnShortCalldata routes non-static <4-byte frames on catch-all apps through SHORT_CALLDATA_SENTINEL, clamping min(+1,000,000, 0) = 0 so 100-gwei SWAP executes first"
                 .to_owned(),
     })
 }

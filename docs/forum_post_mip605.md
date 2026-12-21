@@ -1,8 +1,8 @@
-# Draft Reply for `forum.monad.xyz` — MIP-605 (APES) Empirical Verification, Spec Bugs & DoS/BAM Mitigations
+# MIP-605 Empirical Solver, Edge-Case Notes & Latency Bounds (`monad-apes-engine`)
 
-We built **`monad-apes-engine`**, a standalone deterministic Rust solver and adversarial simulator for **MIP 605** (zero `HashMap`/`HashSet`, zero `unsafe`, exact 256-bit intermediate scoring, twin-bucket condensation, reverse-CSR incoming unanimity index, and generation-stamped iterative Tarjan SCC), designed around the handoff boundary between **`category-labs/monad-bft`** (Cadence MCP finalized proposal-list deduplication) and **`category-labs/monad`** (pre-execution block translation, §3.4 EVM frame checks, and receipt generation).
+I spent some time implementing a standalone Rust solver and simulation harness for **MIP-605** (`monad-apes-engine` — deterministic `BTreeMap`/`BTreeSet` state, zero `unsafe`, two-limb `i256` intermediate linear scoring, twin-bucket condensation for single-opinion chains, and generation-stamped iterative Tarjan SCC). I structured the input/output boundary around the handoff from `monad-bft` (deduplicated Cadence MCP slot batch + account `base_nonces`) into `monad` (pre-execution DAG translation, §3.4 frame checks, and receipt output).
 
-Every test (`57` unit/property/fuzz suites), exploit PoC, and `--release` benchmark below can be reproduced in <60 seconds (commits `58e6342` $\to$ `80ef119`, `8326f28`, `228dbb6`):
+Everything below is reproducible locally in under a minute (`--release` matters for the graph benchmarks):
 
 ```bash
 cargo test --workspace
@@ -11,65 +11,72 @@ cargo run --release -p apes-cli -- bam
 cargo run --release -p apes-bench --example latency_report
 ```
 
-Here are four concrete findings from fuzzing and benchmarking the MIP-605 specification at `50,000` txs/block.
+While testing my condensed solver against an unoptimized $O(N^3)$ pairwise matrix oracle across 1,000+ random cyclic/wildcard/nonce graphs and 600 multi-proposer nonce-gap merges, I ran into a few spec edge cases and latency behaviors worth flagging.
 
 ---
 
-### 1. Reference Engine, Formal $O(N^3)$ Oracle Equivalence & Realistic `50k`-Tx Latency
+### 1. Signed `int128` Intermediate Multiply Overflow Inside Valid `register()` Bounds (`APES-03`)
 
-- **Oracle & Permutation Verification:** Verified bit-for-bit against an uncondensed $O(N^3)$ pairwise matrix oracle (`bruteforce_mip605_oracle`) across **1,000+ randomized cyclic/wildcard/nonce topologies** and **600 Cadence MCP multi-proposer slot merges** (lagging `< base_nonce` duplicates + cross-slot nonce gaps), upholding 100% permutation invariance.
-- **Realistic Disjoint-Cycle Throughput (`50,000` Txs, `--release`):** `19.67 ms` p50 (`acyclic`), `29.30–29.98 ms` p50 (`figure6_10pct`, `391` SCCs / `1,666` demotions), and `33.05–33.29 ms` p50 (`dense_multihop_15pct`, `958` SCCs / `2,000` demotions) — comfortably inside a `100 ms` Cadence slot translation budget.
+In §3.2, `LinearScore` stores signed `int128` `slope` ($a_i$) and `intercept` ($b_i$), and `register()` checks that the two endpoints fit in `int128`: $b_i$ (at $v = 0$) and $a_i \cdot \text{max\_parameter} + b_i$ (at $v = \text{max\_parameter}$).
 
----
+When $a_i$ and $b_i$ have opposite signs, endpoint validity does **not** guarantee that the intermediate product $a_i \cdot v$ fits in signed `int128`. Counterexample:
+- `slope = 2^127 - 1`, `intercept = -2^127`, `max_parameter = 2`
+- $v = 0 \implies -2^{127}$ (fits in `int128`)
+- $v = 2 \implies (2^{127} - 1)\cdot 2 - 2^{127} = 2^{127} - 2$ (fits in `int128`, so `register()` passes)
 
-### 2. Three Spec Bugs Found via Fuzzing & Static Audit (`APES-03`, `APES-02`, `APES-01`)
+At $v = 2$, evaluating `a_i * v` directly in **signed** `__int128` in C++ hits signed integer overflow (`2^128 - 2 > INT128_MAX`), which is Undefined Behavior (whereas unsigned 128-bit arithmetic wraps mod $2^{128}$, and saturating 128-bit arithmetic collapses $v = 2$ and $v = 1$ to the same score `-1`).
 
-1. **`APES-03` — Signed `int128` Intermediate Multiplication Overflow Inside Valid `register()` Bounds (§3.2):**
-   - `register()` checks that $b_i$ (`v = 0`) and $a_i \cdot \text{max\_parameter} + b_i$ (`v = max_parameter`) fit in `int128`.
-   - Counterexample: `(slope = 2^127 - 1, intercept = -2^127, max_parameter = 2)`. Both endpoints fit in `int128` (`v = 0 -> -2^127`, `v = 2 -> 2^127 - 2`), so `register()` succeeds — **yet intermediate `slope * 2 = 2^128 - 2` overflows signed 128-bit multiplication before `+ intercept`**, triggering C++ `__int128` UB in `monad` or collapsing `v = 2` and `v = 1` into ties under saturating arithmetic.
-   - *Fix:* Mandate signed **256-bit (`int256`) intermediate evaluation** for `a_i * v + b_i` across all clients (`eval_linear_i256`).
-
-2. **`APES-02` — `< 4`-Byte Calldata Frames Bypass `AllOtherSelectors` Catch-All Scoring (§§3.2, 3.4.1, 3.4.2):**
-   - §3.4.1 treats non-static frames with `< 4` bytes of calldata (`receive()` or 1–3 byte compact `fallback()`) as having "no method," skipping §3.4.2.
-   - If an app registers `Exact(cancel) -> +1,000,000` and `AllOtherSelectors -> 0`, an attacker can declare only `[cancel]` ($U_A(t) = +10^6$), sequence ahead of `100 gwei` swaps at `1 gwei`, and execute a state-mutating `< 4`-byte call on $A$ without reverting or triggering $U_A(t) = \min(+10^6, 0) = 0$.
-   - *Fix:* Route non-static `< 4`-byte frames through `AllOtherSelectors` (via a reserved fallback sentinel in `interaction_list`) whenever a catch-all clause is registered.
-
-3. **`APES-01` — Unilateral `Single -> Multi` Scope Spoofing via Uncalled Dummy Contract (§§3.1, 3.2):**
-   - Because `register()` is permissionless and `interaction_list` is only an upper bound on runtime calls, any caller can append an uncalled dummy opinionated contract `Z` (`0` CALLs at runtime) to flip an app's evaluation from `singleOutOfSet` to `multiOutOfSet` whenever `multi*(v) > single*(v)`.
-   - *Fix:* Enforce `multi*(v) <= single*(v)` at the two endpoints $v \in \{0, \text{max\_parameter}\}$ in $O(1)$ during `register()`.
+**Suggestion:** Explicitly specify widened **signed 256-bit (`int256`) intermediate evaluation** for `(int256(a_i) * int256(uint256(v))) + int256(b_i)` in §3.2 (implemented via `eval_linear_i256` in `apes-core`).
 
 ---
 
-### 3. Worst-Case Consensus DoS (`776 ms` Mega-SCC) & Zero-Fee Priority Laundering
+### 2. Why `abort_on_demotion` Misses Figure-6 Displacement (`max_rank_slippage`, `BAM-01`)
 
-While 958 *disjoint* multi-hop SCCs resolve in `33 ms` at `50k` txs, an attacker spending `5%` of block space (`834` helper cycles spanning high-to-low scores) can merge `~47,500` innocent single-opinion swaps into **one block-wide mega-SCC** (`global_cascade_5pct`). Under §3.3.5's sequential one-victim-at-a-time rule, `834` Tarjan rescans over `~50k` vertices take **`775.99 ms` p50 (`--release`) — `7.8x` over a `100 ms` slot budget**:
+Looking at how Solana's Jito BAM uses sub-slot TTLs to drop displaced orders rather than executing them against stale state, I tested adding pre-execution demotion guardrails to APES transactions.
 
-| `50,000`-Tx Workload (`--release`) | SCCs | Demotions | Cap Collapses | p50 | p99 | Max | Speedup |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `acyclic_baseline` | 0 | 0 | 0 | `19.67 ms` | `21.40 ms` | `22.45 ms` | — |
-| `figure6_10pct_asymmetric` | 391 | 1,666 | 0 | `29.30 ms` | `29.73 ms` | `29.84 ms` | — |
-| `dense_multihop_15pct_asymmetric` | 958 | 2,000 | 0 | `33.05 ms` | `33.28 ms` | `33.39 ms` | — |
-| **`global_cascade_5pct_baseline` (Unmitigated Mega-SCC)** | **1** | **834** | **0** | **`775.99 ms`** | **`780.40 ms`** | **`789.36 ms`** | **`1.0x`** |
-| **`global_cascade_5pct_cap16` (`max_demotions_per_block = 16`)** | **1** | **16** | **1** | **`42.83 ms`** | **`43.34 ms`** | **`43.36 ms`** | **`18.3x`** |
-| **`global_cascade_5pct_batch64` (`demotion_batch_size = 64`)** | **1** | **14** | **0** | **`36.39 ms`** | **`36.80 ms`** | **`37.11 ms`** | **`21.5x`** |
-
-- **Two Deterministic Consensus Bounds (`APES-06`, both fuzz-verified 100% bit-for-bit permutation-invariant across 1,200 randomized multi-SCC shuffles):**
-  1. **`demotion_batch_size = 64` (`36.39 ms` p50, `21.5x` speedup):** Demotes $k = \min(64, \max(1, M/3))$ lowest-Default-Order candidates per pass. Note on semantics: while $k = 1$ preserves **verbatim MIP 605 §3.3.5** on every isolated $\le 5$-tx cycle ($M \le 5$), $k > 1$ is an intentional **bounded-latency relaxation of §3.3.5** when an SCC chains $M > 5$ multi-opinion candidates together.
-  2. **`max_demotions_per_block = 16` (`42.83 ms` p50, `18.3x` speedup):** Executes **verbatim sequential §3.3.5** up to iteration $K$, then runs `collapse_scc_to_default_order` to strip residual intra-SCC explicit unanimity links in linear time — falling back to §3.3.1 Default Order while preserving 100% of mandatory account `Nonce` chains and single-opinion `SingleBucket` chains.
-- **Same-EOA Nonce Collateral (`APES-04`) & `0-gwei` Figure-6 Laundering (`BAM-04`):** Under §3.3.5 $D = \{d\} \cup (\text{nonce\_successors}(d) \cap Y)$, a multi-app hedge at `nonce = 0` lets a sniper with **zero helper contracts** drag a pure single-opinion `500 gwei` CLOB `CANCEL` (`nonce = 1`) behind a `101 gwei` take. Furthermore, ordering `[y (idx=1), h (idx=2), c (idx=3)]` lets Figure 6 front-run a `100 gwei/gas` victim at **`0 gwei/gas` total priority tip**; adding a `MultiOpinionFeeFloor` (`F_floor = 35 gwei/gas` on un-whitelisted `tx.sender ∉ S` multi-opinion high scores) enforces a **`3x` fee multiplier** (`>= 105 gwei/gas`) while keeping `0 gwei` retail single-opinion cancels and `0 gwei` `S`-set keepers 100% exempt.
+The sharpest surprise came from MIP-605 Figure 6 (`c -> y -> h -> c` vs. single-opinion victim `x`):
+- An `abort_on_demotion` flag (`demotion_count > 0`) saves **0% of Figure-6 victims**, because `x` is single-opinion and is **never directly demoted** (`demotion_count(x) == 0`). Instead, the attacker's multi-opinion cancel `c` is demoted behind `y` while keeping its unanimity edge `c -> x`, externally pushing `x` from `default_rank = 0` down behind `y`.
+- Checking **`max_rank_slippage`** (`execution_rank <= default_rank + K`) during block translation catches external trampoline displacement as well as direct cycle demotions (cutting degraded fills from `100% -> 0%` in my 100-slot testbench; pairing with outgoing-trampoline stripping on demoted $D$ lets `x` retain rank `0`).
 
 ---
 
-### 4. Three Low-Overhead Upgrades Grounded in Jito BAM Production Lessons
+### 3. `50,000`-Tx Tail Latency: Disjoint Loops (`~30 ms`) vs. One Bridged Mega-SCC (`776 ms`, `APES-06`)
 
-1. **Sub-Slot Rank-Slippage TTL (`max_rank_slippage`, `BAM-01`):** `abort_on_demotion` (`demotion_count > 0`) misses **100% of Figure-6 victims** because single-opinion victim `x` is never directly demoted (`demotion_count(x) == 0`), yet slips behind `y`. Adding an optional `max_rank_slippage` bound relative to Default Order cuts degraded toxic fills from **`100% -> 0%`** pre-execution; pairing with `AsymmetricCycleBlame` recovers **`100%` of optimal rank-0 Figure-6 fills**.
-2. **Cadence MCP Duplicate-Copy Header Billing (`BAM-02`):** Across `500` simulated $P = 5$ Cadence MCP slots at $q = 25\%$ proposer collusion, charging only `~4,000` translation/sig-verify gas in `monad-bft` for deduplicated `(sender, nonce)` copies lets keepers broadcast to $k = 3..5$ proposers, cutting stale-quote snipes from **`25.20%` ($k = 1$) to `0.20%` ($k = 5$)** and reducing maker slot cost by **44.8%** without TEEs.
-3. **1-Byte Verifiable Sequencing Receipt Word (`status_byte`, `BAM-03`):** Packing a 3-bit provenance tag (`Unanimous`, `FeeTieBreak`, `CycleDemoted`, `Wildcard`, `WildcardDeferred`), `displaced_below_default_order` bit, and 4-bit canonical `scc_nibble` into **1 byte per receipt (`50 KB` per 50k-tx block)** gives wallets and market makers deterministic, consensus-verified auditability.
+On blocks with hundreds of *separate* loops (`391` Figure-6 SCCs or `958` multi-hop SCCs at `50,000` txs), incremental subset Tarjan finishes in **`29–33 ms` p50 (`--release`)**.
+
+Then I tested a worst-case bridging topology (`global_cascade_5pct`): how can just `5%` of a block (`834` 3-tx helper cycles) pull `~47,500` isolated single-opinion swaps into **one single SCC**?
+- On any active market $M$, single-opinion swaps with distinct scores already form a top-to-bottom directed chain (`score_max -> ... -> score_min`). An attacker doesn't need an edge to each swap: placing one multi-app tx above `score_max`, one below `score_min`, and bridging back (`y_bot -> h -> c_top`) makes **every single-opinion swap sandwiched on that market mutually reachable**, collapsing the whole chain into the SCC. Linking `834` such bridges across markets merges `~47,500` vertices into one component.
+- Because §3.3.5 demotes **one** $D$ at a time and re-runs Tarjan on the remaining `~50,000`-node component `834` times (`~0.93 ms/pass`), translation latency jumps to **`775.99 ms` p50** (`~7.8x` over a `100 ms` budget):
+
+| `50,000`-Tx Workload (`--release`) | SCCs | Demotions | Cap Collapses | p50 | p99 | Max |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `acyclic_baseline` | 0 | 0 | 0 | `19.67 ms` | `21.40 ms` | `22.45 ms` |
+| `figure6_10pct_baseline` | 391 | 1,666 | 0 | `29.98 ms` | `30.39 ms` | `30.51 ms` |
+| `dense_multihop_15pct_baseline` | 958 | 2,000 | 0 | `33.29 ms` | `34.78 ms` | `36.08 ms` |
+| **`global_cascade_5pct_baseline` (Sequential §3.3.5)** | **1** | **834** | **0** | **`775.99 ms`** | **`780.40 ms`** | **`789.36 ms`** |
+| **`global_cascade_5pct_cap16` (`max_demotions = 16`)** | **1** | **16** | **1** | **`42.83 ms`** | **`43.34 ms`** | **`43.36 ms`** |
+| **`global_cascade_5pct_batch64` (`batch_size = 64`)** | **1** | **14** | **0** | **`36.39 ms`** | **`36.80 ms`** | **`37.11 ms`** |
+
+I tested two deterministic latency-bounding relaxations (both fuzz-verified bit-for-bit permutation-invariant across 1,200 multi-SCC shuffles, though **neither is drop-in §3.3.5 semantic equivalence once triggered**):
+1. **`max_demotions_per_block = 16` (`42.83 ms` p50):** Runs verbatim sequential §3.3.5 up to 16 demotions; if an SCC still remains, strips residual intra-SCC explicit unanimity links so remaining vertices fall back to §3.3.1 Default Order (preserving all account `Nonce` chains and single-opinion bucket chains).
+2. **`demotion_batch_size = 64` (`36.39 ms` p50):** Demotes $k = \min(64, \max(1, M/3))$ lowest-Default-Order candidates per pass. For small isolated cycles ($M \le 5$), $k = 1$ (matching §3.3.5), while for $M > 5$ it trades strict single-victim §3.3.5 order for `14`-pass convergence.
 
 ---
 
-### Open Question for Category Labs / MIP-605 Authors
+### 4. Smaller Spec & Economic Edge Cases Worth Noting
 
-For bounding worst-case mega-SCC translation time inside Cadence MCP's slot budget, do you prefer:
-- **Option A (`max_demotions_per_block`):** Keep verbatim sequential §3.3.5 up to a hard iteration cap $K$ (e.g. $K = 16..32$) and deterministically collapse any remaining mega-SCC to §3.3.1 Default Order, or
-- **Option B (`demotion_batch_size` + safety cap):** Adopt the $k = \min(B, \max(1, M/3))$ batch relaxation for large SCCs ($M > 5$) so natural multi-market contention still resolves most preference tiers before ever hitting an emergency collapse?
+- **Declaration-vs.-Frame Gap on `< 4`-Byte Vault/Wrapper Calldata (`APES-02`, §§3.2, 3.4.1, 3.4.2):** On native-MON vaults, liquid-staking wrappers, or hooks that expose a non-static `receive() external payable` (`0`-byte calldata) or `< 4`-byte `fallback()` alongside a high-priority 4-byte method (e.g., `cancelWithdraw()`), a multi-frame caller can **execute both** the declared 4-byte method and a `0`-byte `receive()` deposit in the same tx. Because §3.4.1 treats `< 4`-byte frames as having "no method," `AllOtherSelectors` (`score 0`) never enters $U_A(t) = \min(\dots)$. Routing non-static `< 4`-byte frames on catch-all contracts through a reserved fallback sentinel closes the gap.
+- **Same-EOA Nonce-Coupled Collateral Demotion (`APES-04`, §§3.3.3, 3.3.5):** If a market maker submits `tx_0` (`nonce 0`, multi-app rebalance across `Venue_A` and `Venue_B`, `100 gwei`) and `tx_1` (`nonce 1`, pure single-opinion `CANCEL` on `CLOB_M`, `500 gwei`) from the **same EOA**, a single multi-app sniper `tx_snipe` (`CLOB_M` + `Venue_A`, `101 gwei`) closes a 3-vertex cycle:
+  `tx_0 --(nonce 0->1)--> tx_1 --(CLOB_M: cancel > take)--> tx_snipe --(Venue_A)--> tx_0`.
+  When `tx_0` (`100 < 101 gwei`) is demoted, $D = \{\text{tx}_0\} \cup (\text{nonce\_successors}(\text{tx}_0) \cap Y) = \{\text{tx}_0, \text{tx}_1\}$ drags `tx_1` behind `tx_snipe` with zero helper contracts. Makers will need separate EOAs (or 2D nonces) for cancel lanes.
+- **Clause-Design Hazard When `multi* > single*` (`APES-01`, §§3.1, 3.2):** *Conditional on unused declared entries remaining valid upper bounds:* if an app author registers a clause with `multi*(v) > single*(v)`, callers can list an uninvoked second opinionated contract to select the `multi*` branch. An $O(1)$ two-endpoint lint at `register()` (`v = 0` and `v = max_parameter`) flags non-monotone clauses.
+- **Economic Trade-Offs (`BAM-02`, `BAM-04`, `BAM-03`):**
+  - *Figure-6 at `0 gwei` (`BAM-04`):* Ordering `[y (idx=1), h (idx=2), c (idx=3)]` lets Figure 6 front-run a `100 gwei/gas` victim at `0 gwei/gas` tip. A multi-opinion score-band fee floor (`35 gwei/gas` on un-whitelisted `tx.sender ∉ S` multi-app high scores) creates a `3x` cost multiplier (`>= 105 gwei/gas`) while leaving `0 gwei` single-app cancels free—though setting it too high taxes legitimate multi-pool routers in quiet blocks.
+  - *Simulated Cadence MCP Duplicate-Header Billing (`BAM-02`):* Under a **simulated RFC fee assumption** where `monad-bft` charges only `~4,000` header/sig-verify gas (rather than full `45,000` execution gas) for deduplicated `(sender, nonce)` copies across $P = 5$ proposers, broadcasting oracle updates to $k = 5$ proposers at $25\%$ proposer collusion cuts stale-quote snipes from `25.2%` to `0.2%` at `44.8%` lower maker slot cost.
+  - *1-Byte Receipt Provenance (`BAM-03`):* Packing a 3-bit provenance tag, displacement bit, and 4-bit SCC nibble into `1 byte/receipt` (`50 KB` per `50k`-tx block) gives wallets and makers deterministic visibility into why a tx moved.
+
+---
+
+### Question for the Authors
+
+On bounding worst-case mega-SCC latency (`APES-06`), would you lean toward a hard sequential §3.3.5 iteration cap that collapses residual mega-SCCs to Default Order (`max_demotions_per_block`), an adaptive batch relaxation for large components (`demotion_batch_size`), or pricing multi-app declarations superlinearly in intrinsic gas so building an 800-cycle bridge is prohibitively expensive?
